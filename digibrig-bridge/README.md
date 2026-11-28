@@ -252,3 +252,19 @@ virtual COM pair via `--serial`. Copy the certificate and token to that machine
 over a secure channel. `--map-modem` is experimental, depends on the virtual
 driver's wiring, and cannot key the router unless its service explicitly enables
 RTS/DTR. It has not been tested on Windows.
+
+### CAT PTT watchdog (development)
+
+The router advertises its CAT PTT watchdog in the authenticated handshake.
+When a capable client starts a CAT transmission, it supplies both the radio's
+key and unkey commands. The router retains the unkey command, requires lease
+refreshes, and sends unkey after 750 ms without a refresh or during session
+cleanup. A late refresh does not re-key the radio. Older clients can continue
+to use the existing serial interface; their raw CAT PTT commands are not
+covered by this lease. A client must not use guarded CAT PTT unless the router
+advertises the capability.
+
+This is not a guarantee against router power loss, forced termination of the
+router process, serial failure, or a radio that ignores its CAT release command.
+The updated router and a capable client need to be deployed and tested with a
+dummy load before relying on this path for transmission.

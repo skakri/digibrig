@@ -7,6 +7,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod cat_ptt;
 #[cfg(feature = "clock-recovery-experiment")]
 pub mod clock_recovery;
 pub mod discovery;
@@ -44,12 +45,36 @@ impl PttLease {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
-    Authenticate { token: String },
-    Ready { version: u8 },
-    Serial { bytes: Vec<u8> },
-    SetLines { rts: bool, dtr: bool },
-    SerialSettings { baud: u32 },
-    Error { message: String },
+    Authenticate {
+        token: String,
+    },
+    Ready {
+        version: u8,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cat_ptt_watchdog: bool,
+    },
+    Serial {
+        bytes: Vec<u8>,
+    },
+    SetLines {
+        rts: bool,
+        dtr: bool,
+    },
+    CatPttStart {
+        on: Vec<u8>,
+        off: Vec<u8>,
+    },
+    CatPttKeepalive,
+    CatPttStop,
+    CatPttState {
+        keyed: bool,
+    },
+    SerialSettings {
+        baud: u32,
+    },
+    Error {
+        message: String,
+    },
 }
 
 pub async fn write_control<W: AsyncWrite + Unpin>(
@@ -131,6 +156,32 @@ mod tests {
         sequence_is_newer, write_control,
     };
     use tokio::io::{self, AsyncWriteExt};
+
+    #[test]
+    fn capability_negotiation_is_compatible_with_older_ready_messages() {
+        let old = br#"{"type":"ready","version":2}"#;
+        assert_eq!(
+            serde_json::from_slice::<Control>(old).unwrap(),
+            Control::Ready {
+                version: super::PROTOCOL_VERSION,
+                cat_ptt_watchdog: false,
+            }
+        );
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Legacy {
+            Ready { version: u8 },
+        }
+        let modern = serde_json::to_vec(&Control::Ready {
+            version: super::PROTOCOL_VERSION,
+            cat_ptt_watchdog: true,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<Legacy>(&modern).unwrap(),
+            Legacy::Ready { version: 2 }
+        ));
+    }
 
     #[test]
     fn audio_round_trip_and_rejects_wrong_size() {

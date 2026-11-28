@@ -74,14 +74,21 @@ pub async fn authenticate_server(
     Ok((send, recv))
 }
 
-pub async fn authenticate_client(
+/// The capability is absent on older routers, which must remain receive-only for CAT PTT.
+pub struct ClientHandshake {
+    pub send: SendStream,
+    pub receive: RecvStream,
+    pub cat_ptt_watchdog: bool,
+}
+
+pub async fn authenticate_client_with_capabilities(
     connection: &Connection,
     token: &str,
-) -> Result<(SendStream, RecvStream)> {
+) -> Result<ClientHandshake> {
     if token.len() < 32 {
         bail!("authentication token must contain at least 32 bytes");
     }
-    let (mut send, mut recv) = connection.open_bi().await?;
+    let (mut send, mut receive) = connection.open_bi().await?;
     write_control(
         &mut send,
         &Control::Authenticate {
@@ -89,8 +96,23 @@ pub async fn authenticate_client(
         },
     )
     .await?;
-    match time::timeout(HANDSHAKE_TIMEOUT, read_control(&mut recv)).await?? {
-        Control::Ready { version } if version == PROTOCOL_VERSION => Ok((send, recv)),
+    match time::timeout(HANDSHAKE_TIMEOUT, read_control(&mut receive)).await?? {
+        Control::Ready {
+            version,
+            cat_ptt_watchdog,
+        } if version == PROTOCOL_VERSION => Ok(ClientHandshake {
+            send,
+            receive,
+            cat_ptt_watchdog,
+        }),
         _ => bail!("server rejected authentication or protocol version"),
     }
+}
+
+pub async fn authenticate_client(
+    connection: &Connection,
+    token: &str,
+) -> Result<(SendStream, RecvStream)> {
+    let handshake = authenticate_client_with_capabilities(connection, token).await?;
+    Ok((handshake.send, handshake.receive))
 }

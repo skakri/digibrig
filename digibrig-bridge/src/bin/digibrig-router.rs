@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use digirig_bridge::{
-    Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, decode_audio,
+    Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, cat_ptt::CatPtt, decode_audio,
     discovery::Advertisement, encode_audio, playout::Playout, transport, write_control,
 };
 use quinn::{Connection, rustls::pki_types::CertificateDer};
@@ -151,6 +151,7 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
         &mut control_out,
         &Control::Ready {
             version: PROTOCOL_VERSION,
+            cat_ptt_watchdog: true,
         },
     )
     .await
@@ -160,6 +161,7 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
         return Err(error.into());
     }
     let mut audio_capture = tokio::spawn(capture_audio(connection.clone(), options.audio.clone()));
+    let mut cat_ptt = CatPtt::default();
     let result = async {
         let mut buf = [0; 1024];
         let mut expiry = time::interval(Duration::from_millis(100));
@@ -176,6 +178,15 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
                         time::timeout(Duration::from_millis(150), serial.write_all(&bytes)).await??;
                         if options.verbose { eprintln!("serial TX: {} bytes", bytes.len()); }
                     },
+                    Control::CatPttStart { on, off } => {
+                        cat_ptt.start(&mut serial, &on, off, Instant::now()).await?;
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: true })).await??;
+                    }
+                    Control::CatPttKeepalive => cat_ptt.refresh(Instant::now()),
+                    Control::CatPttStop => {
+                        cat_ptt.release(&mut serial).await?;
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: false })).await??;
+                    },
                     Control::SetLines { rts, dtr } => {
                         if (rts || dtr) && !options.allow_ptt { bail!("remote RTS/DTR control is disabled"); }
                         serial.write_request_to_send(rts)?;
@@ -186,6 +197,10 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
                     _ => bail!("unexpected control message"),
                 },
                 _ = expiry.tick() => {
+                    if cat_ptt.expire(&mut serial, Instant::now()).await? {
+                        eprintln!("CAT PTT lease expired; sent release command");
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: false })).await??;
+                    }
                     if ptt_lease.expire(Instant::now()) {
                         serial.write_request_to_send(false)?;
                         serial.write_data_terminal_ready(false)?;
@@ -197,6 +212,9 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
             }
         }
     }.await;
+    if let Err(error) = cat_ptt.release(&mut serial).await {
+        eprintln!("CAT PTT release failed during cleanup: {error:#}");
+    }
     let _ = serial.write_request_to_send(false);
     let _ = serial.write_data_terminal_ready(false);
     control_reader.abort();
