@@ -1,0 +1,11 @@
+CONFIG_TARGET_ipq40xx=y
+CONFIG_TARGET_ipq40xx_generic=y
+CONFIG_TARGET_ipq40xx_generic_DEVICE_asus_rt-ac58u=y
+CONFIG_PACKAGE_audio-support=y
+CONFIG_PACKAGE_kmod-usb-audio=y
+CONFIG_PACKAGE_kmod-usb-serial-cp210x=y
+CONFIG_PACKAGE_alsa-utils=y
+CONFIG_PACKAGE_usbutils=y
+CONFIG_PACKAGE_socat=y
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_wpad-basic-mbedtls=y

@@ -1,0 +1,297 @@
+use std::{
+    fs,
+    net::SocketAddr,
+    path::PathBuf,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use digirig_bridge::{
+    Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, decode_audio,
+    discovery::Advertisement, encode_audio, playout::Playout, transport, write_control,
+};
+use quinn::{Connection, rustls::pki_types::CertificateDer};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::oneshot,
+    time,
+};
+use tokio_serial::{SerialPort, SerialPortBuilderExt};
+
+#[cfg(all(feature = "jemalloc", target_os = "linux", target_arch = "arm"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[derive(Parser)]
+struct Options {
+    #[arg(long, default_value = "0.0.0.0:7443")]
+    listen: SocketAddr,
+    #[arg(long)]
+    certificate: PathBuf,
+    #[arg(long)]
+    private_key: PathBuf,
+    #[arg(long)]
+    token_file: PathBuf,
+    #[arg(long, default_value = "/dev/ttyUSB0")]
+    serial: String,
+    #[arg(long, default_value = "hw:0,0")]
+    audio: String,
+    /// ALSA card containing the Digirig's Auto Gain Control switch.
+    #[arg(long, default_value = "0")]
+    mixer_card: String,
+    #[arg(long, default_value_t = 9600)]
+    baud: u32,
+    /// Log serial byte counts without logging the data itself.
+    #[arg(long)]
+    verbose: bool,
+    /// Report audio buffering statistics every 30 seconds.
+    #[arg(long)]
+    stats: bool,
+    /// ALSA playback buffer in milliseconds, in addition to network buffering.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(30..=200))]
+    playback_buffer_ms: u32,
+    /// Experimentally correct playback clock drift; changes audio samples.
+    #[cfg(feature = "clock-recovery-experiment")]
+    #[arg(long)]
+    experimental_clock_recovery: bool,
+    /// Permit remote RTS/DTR assertions. Disabled until explicitly enabled.
+    #[arg(long)]
+    allow_ptt: bool,
+    /// Disable LAN service advertisement.
+    #[arg(long)]
+    no_mdns: bool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let options = Options::parse();
+    let certs = rustls_pemfile::certs(&mut fs::read(&options.certificate)?.as_slice())
+        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
+    let cert = certs
+        .into_iter()
+        .next()
+        .context("certificate file is empty")?;
+    let key = rustls_pemfile::private_key(&mut fs::read(&options.private_key)?.as_slice())?
+        .context("private key file is empty")?;
+    let token = fs::read_to_string(&options.token_file)?.trim().to_owned();
+    if token.len() < 32 {
+        bail!("token must contain at least 32 bytes");
+    }
+    let endpoint = transport::server_endpoint(options.listen, cert, key)?;
+    eprintln!("listening on {}", endpoint.local_addr()?);
+    let _advertisement = if options.no_mdns {
+        None
+    } else {
+        match Advertisement::start(endpoint.local_addr()?) {
+            Ok(advertisement) => {
+                eprintln!("advertising Digibrig via mDNS");
+                Some(advertisement)
+            }
+            Err(error) => {
+                eprintln!("mDNS unavailable: {error:#}; explicit --server connections still work");
+                None
+            }
+        }
+    };
+    while let Some(incoming) = endpoint.accept().await {
+        match incoming.await {
+            Ok(connection) => {
+                if let Err(error) = session(connection, &token, &options).await {
+                    eprintln!("session ended: {error:#}");
+                }
+            }
+            Err(error) => eprintln!("connection failed: {error}"),
+        }
+    }
+    Ok(())
+}
+
+async fn session(connection: Connection, token: &str, options: &Options) -> Result<()> {
+    let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
+    disable_auto_gain(&options.mixer_card).await?;
+    let mut serial = tokio_serial::new(&options.serial, options.baud)
+        .dtr_on_open(false)
+        .open_native_async()?;
+    serial.write_request_to_send(false)?;
+    serial.write_data_terminal_ready(false)?;
+    let (control_reader, mut control_messages) = transport::control_messages(control_in);
+    let (playback_ready, playback_started) = oneshot::channel();
+    let mut audio_playback = tokio::spawn(play_audio(
+        connection.clone(),
+        options.audio.clone(),
+        options.stats,
+        options.playback_buffer_ms,
+        {
+            #[cfg(feature = "clock-recovery-experiment")]
+            {
+                options.experimental_clock_recovery
+            }
+            #[cfg(not(feature = "clock-recovery-experiment"))]
+            {
+                false
+            }
+        },
+        playback_ready,
+    ));
+    // Do not release the client until the mixer, serial port, and playback task
+    // are ready; otherwise initial packets accumulate during device setup.
+    let playback_result = time::timeout(Duration::from_secs(3), playback_started)
+        .await
+        .context("playback setup timed out")
+        .and_then(|result| result.context("playback setup failed"));
+    if let Err(error) = playback_result {
+        control_reader.abort();
+        audio_playback.abort();
+        return Err(error);
+    }
+    if let Err(error) = write_control(
+        &mut control_out,
+        &Control::Ready {
+            version: PROTOCOL_VERSION,
+        },
+    )
+    .await
+    {
+        control_reader.abort();
+        audio_playback.abort();
+        return Err(error.into());
+    }
+    let mut audio_capture = tokio::spawn(capture_audio(connection.clone(), options.audio.clone()));
+    let result = async {
+        let mut buf = [0; 1024];
+        let mut expiry = time::interval(Duration::from_millis(100));
+        let mut ptt_lease = PttLease::default();
+        loop {
+            tokio::select! {
+                read = serial.read(&mut buf) => {
+                    let n = read?;
+                    if n == 0 { bail!("serial port closed"); }
+                    time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::Serial { bytes: buf[..n].to_vec() })).await??;
+                }
+                message = control_messages.recv() => match message.context("control reader stopped")?? {
+                    Control::Serial { bytes } => {
+                        time::timeout(Duration::from_millis(150), serial.write_all(&bytes)).await??;
+                        if options.verbose { eprintln!("serial TX: {} bytes", bytes.len()); }
+                    },
+                    Control::SetLines { rts, dtr } => {
+                        if (rts || dtr) && !options.allow_ptt { bail!("remote RTS/DTR control is disabled"); }
+                        serial.write_request_to_send(rts)?;
+                        serial.write_data_terminal_ready(dtr)?;
+                        ptt_lease.update(rts, dtr, Instant::now());
+                    }
+                    Control::SerialSettings { baud } if (300..=4_000_000).contains(&baud) => serial.set_baud_rate(baud)?,
+                    _ => bail!("unexpected control message"),
+                },
+                _ = expiry.tick() => {
+                    if ptt_lease.expire(Instant::now()) {
+                        serial.write_request_to_send(false)?;
+                        serial.write_data_terminal_ready(false)?;
+                    }
+                }
+                _ = connection.closed() => bail!("QUIC connection closed"),
+                result = &mut audio_capture => { result??; bail!("audio capture stopped"); }
+                result = &mut audio_playback => { result??; bail!("audio playback stopped"); }
+            }
+        }
+    }.await;
+    let _ = serial.write_request_to_send(false);
+    let _ = serial.write_data_terminal_ready(false);
+    control_reader.abort();
+    audio_capture.abort();
+    audio_playback.abort();
+    connection.close(0_u32.into(), b"session ended");
+    result
+}
+
+async fn disable_auto_gain(card: &str) -> Result<()> {
+    let output = Command::new("amixer")
+        .env("LC_ALL", "C")
+        .args(["-c", card, "sset", "Auto Gain Control", "off"])
+        .output()
+        .await
+        .context("could not run amixer to disable automatic gain")?;
+    if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("[off]") {
+        bail!("could not verify that automatic gain is off on ALSA card {card}");
+    }
+    Ok(())
+}
+
+async fn capture_audio(connection: Connection, device: String) -> Result<()> {
+    let mut process = Command::new("arecord")
+        .args([
+            "-q", "-D", &device, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "1", "-F",
+            "10000", "-B", "40000",
+        ])
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = process.stdout.take().context("capture stdout missing")?;
+    let mut frame = [0_u8; PCM_BYTES];
+    let mut sequence = 0_u32;
+    loop {
+        output.read_exact(&mut frame).await?;
+        connection.send_datagram(encode_audio(sequence, &frame).unwrap().into())?;
+        sequence = sequence.wrapping_add(1);
+    }
+}
+
+async fn play_audio(
+    connection: Connection,
+    device: String,
+    report_stats: bool,
+    buffer_ms: u32,
+    correct_clock: bool,
+    ready: oneshot::Sender<()>,
+) -> Result<()> {
+    let buffer_us = (buffer_ms * 1_000).to_string();
+    let mut process = Command::new("aplay")
+        .args([
+            "-q", "-D", &device, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2", "-F",
+            "10000", "-B", &buffer_us,
+        ])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut input = process.stdin.take().context("playback stdin missing")?;
+    let _ = ready.send(());
+    let mut playout = Playout::new(correct_clock);
+    let mut playback_clock = time::interval(Duration::from_millis(10));
+    playback_clock.set_missed_tick_behavior(time::MissedTickBehavior::Burst);
+    let mut stats_clock = time::interval(Duration::from_secs(30));
+    let mut mono = [0_i16; FRAME_SAMPLES];
+    let mut stereo = [0_u8; PCM_BYTES * 2];
+    let mut last_arrival: Option<Instant> = None;
+    let mut max_gap = Duration::ZERO;
+    loop {
+        tokio::select! {
+            packet = connection.read_datagram() => {
+                let packet = packet?;
+                if let Some((sequence, pcm)) = decode_audio(&packet) {
+                    let now = Instant::now();
+                    if let Some(previous) = last_arrival { max_gap = max_gap.max(now.duration_since(previous)); }
+                    last_arrival = Some(now);
+                    playout.push(sequence, &pcm);
+                }
+            }
+            _ = playback_clock.tick() => {
+                playout.render(&mut mono);
+                for (sample, out) in mono.iter().zip(stereo.as_chunks_mut::<4>().0) {
+                    let sample = sample.to_le_bytes();
+                    out[..2].copy_from_slice(&sample);
+                    out[2..].copy_from_slice(&sample);
+                }
+                time::timeout(Duration::from_millis(30), input.write_all(&stereo)).await??;
+            }
+            _ = stats_clock.tick(), if report_stats => {
+                let stats = playout.stats();
+                eprintln!("audio rx={} late={} duplicate={} missing={} rebuffer={} resync={} target_ms={} queued_ms={} correction_ppm={} max_gap_ms={}",
+                    stats.received, stats.late, stats.duplicates, stats.missing, stats.rebuffering, stats.resyncs,
+                    playout.target_frames() * 10, playout.buffered_frames() * 10, playout.correction_ppm(), max_gap.as_millis());
+                max_gap = Duration::ZERO;
+            }
+        }
+    }
+}

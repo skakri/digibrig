@@ -1,0 +1,25 @@
+#!/bin/sh
+# This PC's NetworkManager profile for the home Wi-Fi used by Digibrig.
+# Periodic background scans interrupt low-latency audio. See the bridge README.
+set -eu
+
+interface=${1:-}
+action=${2:-}
+profile_uuid=f8904f7e-9812-44da-9958-1c1a63514150
+
+[ "$interface" = wlp5s0 ] || exit 0
+[ "$action" = up ] || exit 0
+[ "${CONNECTION_UUID:-}" = "$profile_uuid" ] || exit 0
+
+# Dispatcher events can be stale if another connection replaced this one.
+current_uuid=$(/usr/bin/nmcli -g GENERAL.CON-UUID device show "$interface")
+[ "$current_uuid" = "$profile_uuid" ] || exit 0
+status=$(/usr/sbin/wpa_cli -s /run -i "$interface" status)
+state=$(printf '%s\n' "$status" | sed -n 's/^wpa_state=//p')
+network_id=$(printf '%s\n' "$status" | sed -n 's/^id=//p')
+[ "$state" = COMPLETED ] || exit 1
+case "$network_id" in ''|*[!0-9]*) exit 1 ;; esac
+
+result=$(/usr/sbin/wpa_cli -s /run -i "$interface" set_network "$network_id" bgscan '""')
+[ "$result" = OK ] || { echo "Could not disable Wi-Fi background scan: $result" >&2; exit 1; }
+/usr/bin/logger -t digibrig-wifi "Disabled background scans on $interface for Digibrig"

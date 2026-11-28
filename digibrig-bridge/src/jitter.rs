@@ -1,0 +1,170 @@
+//! Bounded, adaptive 10 ms packet buffer. Missing audio is replaced by silence.
+
+use crate::{PCM_BYTES, sequence_is_newer};
+
+const CAPACITY: usize = 16;
+const MIN_TARGET: usize = 2;
+const MAX_TARGET: usize = 12;
+const STABLE_FRAMES: u32 = 3_000;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JitterStats {
+    pub received: u64,
+    pub late: u64,
+    pub duplicates: u64,
+    pub missing: u64,
+    pub rebuffering: u64,
+    pub resyncs: u64,
+}
+
+pub struct JitterBuffer {
+    slots: Vec<Option<(u32, [u8; PCM_BYTES])>>,
+    next: Option<u32>,
+    buffered: usize,
+    target: usize,
+    primed: bool,
+    stable: u32,
+    stats: JitterStats,
+}
+
+impl Default for JitterBuffer {
+    fn default() -> Self {
+        Self {
+            slots: vec![None; CAPACITY],
+            next: None,
+            buffered: 0,
+            target: 4,
+            primed: false,
+            stable: 0,
+            stats: JitterStats::default(),
+        }
+    }
+}
+
+impl JitterBuffer {
+    pub fn push(&mut self, sequence: u32, pcm: &[u8]) -> bool {
+        let Ok(frame) = <[u8; PCM_BYTES]>::try_from(pcm) else {
+            return false;
+        };
+        self.stats.received += 1;
+        let next = *self.next.get_or_insert(sequence);
+        if sequence != next && !sequence_is_newer(sequence, next) {
+            self.stats.late += 1;
+            return false;
+        }
+        if sequence.wrapping_sub(next) as usize >= CAPACITY {
+            self.slots.fill(None);
+            self.buffered = 0;
+            self.next = Some(sequence);
+            self.primed = false;
+            self.stable = 0;
+            self.target = (self.target + 1).min(MAX_TARGET);
+            self.stats.resyncs += 1;
+        }
+        let index = sequence as usize % CAPACITY;
+        if self.slots[index].is_some() {
+            self.stats.duplicates += 1;
+            return false;
+        }
+        self.slots[index] = Some((sequence, frame));
+        self.buffered += 1;
+        true
+    }
+
+    /// Return one frame on the playback clock; `None` means output silence.
+    pub fn next_frame(&mut self) -> Option<[u8; PCM_BYTES]> {
+        let next = self.next?;
+        if !self.primed {
+            if self.buffered < self.target {
+                self.stats.rebuffering += 1;
+                return None;
+            }
+            self.primed = true;
+        }
+        let index = next as usize % CAPACITY;
+        let slot = self.slots[index].take();
+        self.next = Some(next.wrapping_add(1));
+        if let Some((sequence, frame)) = slot {
+            debug_assert_eq!(sequence, next);
+            self.buffered -= 1;
+            self.stable += 1;
+            if self.stable >= STABLE_FRAMES {
+                self.target = self.target.saturating_sub(1).max(MIN_TARGET);
+                self.stable = 0;
+            }
+            Some(frame)
+        } else {
+            self.stats.missing += 1;
+            self.target = (self.target + 1).min(MAX_TARGET);
+            self.stable = 0;
+            self.primed = false;
+            None
+        }
+    }
+
+    pub fn target_frames(&self) -> usize {
+        self.target
+    }
+    pub fn buffered_frames(&self) -> usize {
+        self.buffered
+    }
+    pub fn stats(&self) -> JitterStats {
+        self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
+
+    #[test]
+    fn buffers_reorders_and_inserts_silence_for_a_gap() {
+        let mut jitter = JitterBuffer::default();
+        let frame = [7_u8; PCM_BYTES];
+        for n in [10, 12, 11] {
+            assert!(jitter.push(n, &frame));
+        }
+        assert_eq!(jitter.next_frame(), None);
+        assert!(jitter.push(13, &frame));
+        for _ in 10..14 {
+            assert_eq!(jitter.next_frame(), Some(frame));
+        }
+        assert_eq!(jitter.next_frame(), None);
+        assert_eq!(jitter.target_frames(), 5);
+        assert_eq!(jitter.stats().missing, 1);
+        assert!(!jitter.push(14, &frame));
+        assert_eq!(jitter.stats().late, 1);
+    }
+
+    #[test]
+    fn wraps_sequence_and_rejects_duplicates() {
+        let mut jitter = JitterBuffer::default();
+        let frame = [3_u8; PCM_BYTES];
+        for n in [u32::MAX - 1, u32::MAX, 0, 1] {
+            assert!(jitter.push(n, &frame));
+        }
+        assert!(!jitter.push(0, &frame));
+        for _ in 0..4 {
+            assert_eq!(jitter.next_frame(), Some(frame));
+        }
+        assert_eq!(jitter.stats().duplicates, 1);
+    }
+
+    #[test]
+    fn bounds_future_packets_and_decays_target_after_stability() {
+        let mut jitter = JitterBuffer::default();
+        let frame = [0_u8; PCM_BYTES];
+        assert!(jitter.push(1, &frame));
+        assert!(jitter.push(1_000, &frame));
+        assert_eq!(jitter.stats().resyncs, 1);
+        for seq in 1_001..1_005 {
+            jitter.push(seq, &frame);
+        }
+        for seq in 1_005..(1_005 + STABLE_FRAMES) {
+            assert!(jitter.next_frame().is_some());
+            assert!(jitter.push(seq, &frame));
+        }
+        assert_eq!(jitter.target_frames(), 4);
+        assert!(jitter.target_frames() <= MAX_TARGET);
+    }
+}

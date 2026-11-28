@@ -1,0 +1,43 @@
+[package]
+name = "digirig_bridge"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+cpal = { version = "0.18.2", optional = true }
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+mdns-sd = "0.21.3"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls-pemfile = "2.2.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serialport = { version = "4.10.1", default-features = false }
+subtle = "2.6.1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "signal", "sync", "process"] }
+tokio-serial = { version = "5.5.0", default-features = false }
+
+[features]
+default = ["clock-recovery-experiment"]
+cpal = ["dep:cpal"]
+jemalloc = ["dep:tikv-jemallocator"]
+codec-bench = []
+clock-recovery-experiment = []
+
+[[bin]]
+name = "digibrig-client"
+path = "src/bin/digibrig-client.rs"
+required-features = ["cpal"]
+
+[[bin]]
+name = "digibrig-codec-bench"
+path = "src/bin/digibrig-codec-bench.rs"
+required-features = ["codec-bench"]
+
+[dev-dependencies]
+rcgen = "0.14.10"
+
+[target.'cfg(all(target_os = "linux", target_arch = "arm"))'.dependencies]
+tikv-jemallocator = { version = "0.7.0", optional = true, default-features = false }

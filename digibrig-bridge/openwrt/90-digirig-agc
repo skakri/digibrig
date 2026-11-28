@@ -1,0 +1,19 @@
+#!/bin/sh
+
+[ "$ACTION" = add ] || exit 0
+case "${DEVNAME:-}" in
+    *controlC*) ;;
+    *) exit 0 ;;
+esac
+
+# The sound-control hotplug event can precede full ALSA mixer registration.
+(
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if lsusb -d 0d8c:0012 2>/dev/null | grep -q . && \
+           amixer -c Device sset 'Auto Gain Control' off >/dev/null 2>&1; then
+            exit 0
+        fi
+        sleep 1
+    done
+    logger -t digirig 'Could not disable automatic gain after sound hotplug'
+) &
