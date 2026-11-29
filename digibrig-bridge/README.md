@@ -20,6 +20,10 @@ radio disconnected while testing.
 
 ## Safety and audio processing
 
+The OpenWrt service and sound hotplug script set Digirig playback and capture
+mixer levels to 100%. The capture control on this device applies +23 dB at
+100%, so adjust the radio output or app level if the signal clips.
+
 The router attempts to disable the Digirig's `Auto Gain Control` mixer switch
 when the sound device appears and when the service starts. It also checks and
 disables the switch at the start of every authenticated session, refusing the
