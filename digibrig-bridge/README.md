@@ -70,10 +70,21 @@ local virtual devices through PipeWire; no networked PulseAudio service is used.
 ## Current router installation
 
 The experimental service is installed as `/usr/sbin/digibrig-router` and runs
-under procd as `digibrig-bridge`. UDP port 7443 is permitted only from the home
-subnet, and authentication is required. The client certificate and secret token
-are in `~/.config/digirig/`; keep the token private. The router's server key and
-token are in `/etc/digirig/`. These files and the service binary are included in
+under procd as `digibrig-bridge`. UDP port 7443 is permitted from the home
+subnet and the configured UniFi Teleport client subnet `192.168.2.0/24`;
+authentication is required. The VPN subnet is specific to this installation and
+should be checked if UniFi changes its allocation. The initial installer only
+allows the home subnet; to restore the VPN rule after a fresh install:
+
+```sh
+uci add_list firewall.digirig_quic.src_ip='192.168.2.0/24'
+uci commit firewall
+/etc/init.d/firewall reload
+```
+
+The certificate and token must still be supplied by every client. The client
+certificate and secret token are in `~/.config/digirig/`; keep the token private.
+The router's server key and token are in `/etc/digirig/`. These files and the service binary are included in
 the router's sysupgrade backup configuration.
 
 Check the service with `ssh root@192.168.1.158 /etc/init.d/digibrig-bridge status`.
