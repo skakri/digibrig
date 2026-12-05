@@ -79,6 +79,7 @@ pub struct ClientHandshake {
     pub send: SendStream,
     pub receive: RecvStream,
     pub cat_ptt_watchdog: bool,
+    pub teardown_watchdog: bool,
 }
 
 pub async fn authenticate_client_with_capabilities(
@@ -100,10 +101,12 @@ pub async fn authenticate_client_with_capabilities(
         Control::Ready {
             version,
             cat_ptt_watchdog,
+            teardown_watchdog,
         } if version == PROTOCOL_VERSION => Ok(ClientHandshake {
             send,
             receive,
             cat_ptt_watchdog,
+            teardown_watchdog,
         }),
         _ => bail!("server rejected authentication or protocol version"),
     }

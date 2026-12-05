@@ -29,7 +29,7 @@ impl Advertisement {
             "digibrig.local.",
             "",
             listen.port(),
-            &[("protocol", "2")][..],
+            &[("protocol", "3")][..],
         )?
         .enable_addr_auto();
         if !ip.is_unspecified() {

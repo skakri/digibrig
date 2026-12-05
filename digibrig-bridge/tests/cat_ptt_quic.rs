@@ -6,7 +6,7 @@ use std::{
 use digirig_bridge::{self as protocol, Control, cat_ptt::CatPtt, transport};
 use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio::{
-    io::{self, AsyncReadExt},
+    io::{self, AsyncReadExt, AsyncWriteExt},
     task::JoinHandle,
     time,
 };
@@ -45,6 +45,7 @@ async fn fixture() -> (
             &Control::Ready {
                 version: protocol::PROTOCOL_VERSION,
                 cat_ptt_watchdog: true,
+                teardown_watchdog: true,
             },
         )
         .await
@@ -58,13 +59,21 @@ async fn fixture() -> (
                     Some(Ok(Control::CatPttStart { on, off })) => lease.start(&mut serial, &on, off, Instant::now()).await.unwrap(),
                     Some(Ok(Control::CatPttKeepalive)) => lease.refresh(Instant::now()),
                     Some(Ok(Control::CatPttStop)) => lease.release(&mut serial).await.unwrap(),
+                    Some(Ok(Control::TeardownRegister { steps })) => {
+                        lease.register_teardown(steps).unwrap();
+                        protocol::write_control(&mut send, &Control::TeardownState { armed: false }).await.unwrap();
+                    }
+                    Some(Ok(Control::TeardownArm)) => {
+                        lease.arm_registered(Instant::now()).unwrap();
+                        protocol::write_control(&mut send, &Control::TeardownState { armed: true }).await.unwrap();
+                    }
                     _ => break,
                 },
                 _ = timer.tick() => { lease.expire(&mut serial, Instant::now()).await.unwrap(); },
                 _ = connection.closed() => break,
             }
         }
-        lease.release(&mut serial).await.unwrap();
+        lease.cleanup(&mut serial, Instant::now()).await.unwrap();
         reader.abort();
     });
     let connection = client.connect(address, "digibrig").unwrap().await.unwrap();
@@ -80,6 +89,63 @@ async fn fixture() -> (
         radio,
         task,
     )
+}
+
+#[tokio::test]
+async fn registered_teardown_runs_in_order_on_disconnect() {
+    let (_endpoint, connection, mut send, mut receive, mut radio, task) = fixture().await;
+    protocol::write_control(
+        &mut send,
+        &Control::TeardownRegister {
+            steps: vec![vec![1, 2], vec![3, 4]],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        protocol::read_control(&mut receive).await.unwrap(),
+        Control::TeardownState { armed: false }
+    );
+    connection.close(0_u32.into(), b"client disappeared");
+    let mut bytes = [0; 4];
+    time::timeout(Duration::from_secs(2), radio.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, [1, 2, 3, 4]);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn armed_teardown_expires_without_a_heartbeat() {
+    let (_endpoint, connection, mut send, mut receive, mut radio, task) = fixture().await;
+    protocol::write_control(
+        &mut send,
+        &Control::TeardownRegister {
+            steps: vec![vec![0x31], vec![0x32]],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        protocol::read_control(&mut receive).await.unwrap(),
+        Control::TeardownState { armed: false }
+    );
+    protocol::write_control(&mut send, &Control::TeardownArm)
+        .await
+        .unwrap();
+    assert_eq!(
+        protocol::read_control(&mut receive).await.unwrap(),
+        Control::TeardownState { armed: true }
+    );
+    let mut bytes = [0; 2];
+    time::timeout(Duration::from_secs(2), radio.read_exact(&mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes, [0x31, 0x32]);
+    connection.close(0_u32.into(), b"test finished");
+    task.await.unwrap();
 }
 
 #[tokio::test]
@@ -155,16 +221,33 @@ async fn child_client_for_kill_test() {
     let mut handshake = transport::authenticate_client_with_capabilities(&connection, TOKEN)
         .await
         .unwrap();
-    assert!(handshake.cat_ptt_watchdog);
+    assert!(handshake.teardown_watchdog);
     protocol::write_control(
         &mut handshake.send,
-        &Control::CatPttStart {
-            on: vec![0x11],
-            off: vec![0x22],
+        &Control::TeardownRegister {
+            steps: vec![vec![0x22]],
         },
     )
     .await
     .unwrap();
+    assert_eq!(
+        protocol::read_control(&mut handshake.receive)
+            .await
+            .unwrap(),
+        Control::TeardownState { armed: false }
+    );
+    protocol::write_control(&mut handshake.send, &Control::TeardownArm)
+        .await
+        .unwrap();
+    assert_eq!(
+        protocol::read_control(&mut handshake.receive)
+            .await
+            .unwrap(),
+        Control::TeardownState { armed: true }
+    );
+    protocol::write_control(&mut handshake.send, &Control::Serial { bytes: vec![0x11] })
+        .await
+        .unwrap();
     // The parent kills this process after observing the key command.
     std::future::pending::<()>().await;
 }
@@ -193,7 +276,8 @@ async fn killed_client_is_unkeyed_without_a_close_message() {
             &mut send,
             &Control::Ready {
                 version: protocol::PROTOCOL_VERSION,
-                cat_ptt_watchdog: true,
+                cat_ptt_watchdog: false,
+                teardown_watchdog: true,
             },
         )
         .await
@@ -204,8 +288,19 @@ async fn killed_client_is_unkeyed_without_a_close_message() {
         loop {
             tokio::select! {
                 message = messages.recv() => match message {
-                    Some(Ok(Control::CatPttStart { on, off })) => lease.start(&mut serial, &on, off, Instant::now()).await.unwrap(),
-                    Some(Ok(Control::CatPttKeepalive)) => lease.refresh(Instant::now()),
+                    Some(Ok(Control::TeardownRegister { steps })) => {
+                        lease.register_teardown(steps).unwrap();
+                        protocol::write_control(&mut send, &Control::TeardownState { armed: false }).await.unwrap();
+                    }
+                    Some(Ok(Control::TeardownArm)) => {
+                        lease.arm_registered(Instant::now()).unwrap();
+                        protocol::write_control(&mut send, &Control::TeardownState { armed: true }).await.unwrap();
+                    }
+                    Some(Ok(Control::Serial { bytes })) => {
+                        assert!(lease.is_armed());
+                        serial.write_all(&bytes).await.unwrap();
+                    }
+                    Some(Ok(Control::TeardownKeepalive)) => lease.refresh(Instant::now()),
                     _ => break,
                 },
                 _ = expiry.tick() => if lease.expire(&mut serial, Instant::now()).await.unwrap() { break; },

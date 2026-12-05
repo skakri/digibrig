@@ -34,6 +34,7 @@ async fn authenticated_session_carries_audio_and_control_both_ways() {
             &Control::Ready {
                 version: PROTOCOL_VERSION,
                 cat_ptt_watchdog: true,
+                teardown_watchdog: false,
             },
         )
         .await

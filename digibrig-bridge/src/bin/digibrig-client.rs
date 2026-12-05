@@ -18,7 +18,7 @@ use cpal::{
 };
 use digirig_bridge::{
     Control, FRAME_SAMPLES, SAMPLE_RATE, decode_audio, discovery, encode_audio, playout::Playout,
-    transport, write_control,
+    read_control, transport, write_control,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -59,6 +59,9 @@ struct Options {
     /// The bridge side of a virtual serial pair.
     #[arg(long)]
     serial: Option<String>,
+    /// Hex-encoded serial command to send on disconnect; repeat for ordered steps.
+    #[arg(long, value_parser = parse_teardown_hex)]
+    teardown_hex: Vec<Vec<u8>>,
     #[arg(long, default_value_t = 9600)]
     baud: u32,
     /// Map virtual port CTS/DSR inputs to router RTS/DTR; requires a compatible virtual-port pair.
@@ -74,6 +77,19 @@ struct Options {
     #[cfg(feature = "clock-recovery-experiment")]
     #[arg(long)]
     experimental_clock_recovery: bool,
+}
+
+fn parse_teardown_hex(value: &str) -> std::result::Result<Vec<u8>, String> {
+    if value.is_empty() || value.len() > 512 || !value.len().is_multiple_of(2) || !value.is_ascii()
+    {
+        return Err("expected 1 to 256 bytes of hexadecimal".into());
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&value[i..i + 2], 16).map_err(|_| "invalid hexadecimal".to_owned())
+        })
+        .collect()
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -128,12 +144,48 @@ async fn main() -> Result<()> {
     let connection = connection.context(
         "no discovered server passed TLS verification; use --server IP:PORT to connect directly",
     )?;
-    let (mut control_out, control_in) = transport::authenticate_client(&connection, &token).await?;
+    let handshake = transport::authenticate_client_with_capabilities(&connection, &token).await?;
+    let (mut control_out, mut control_in) = (handshake.send, handshake.receive);
     if options.probe {
         let result = probe(&connection, options.probe_seconds).await;
         connection.close(0_u32.into(), b"probe ended");
         endpoint.wait_idle().await;
         return result;
+    }
+    let mut pending_serial = Vec::new();
+    if !options.teardown_hex.is_empty() {
+        anyhow::ensure!(
+            handshake.teardown_watchdog,
+            "router does not support teardown instructions"
+        );
+        anyhow::ensure!(
+            options.teardown_hex.len() <= 8
+                && options.teardown_hex.iter().map(Vec::len).sum::<usize>() <= 2048,
+            "teardown instructions are too large"
+        );
+        write_control(
+            &mut control_out,
+            &Control::TeardownRegister {
+                steps: options.teardown_hex.clone(),
+            },
+        )
+        .await?;
+        time::timeout(Duration::from_secs(2), async {
+            loop {
+                match read_control(&mut control_in).await? {
+                    Control::TeardownState { armed: false } => break Ok::<(), anyhow::Error>(()),
+                    Control::Serial { bytes } => {
+                        anyhow::ensure!(
+                            pending_serial.len() + bytes.len() <= 65536,
+                            "too much serial data before teardown acknowledgment"
+                        );
+                        pending_serial.extend(bytes);
+                    }
+                    _ => bail!("unexpected control message before teardown acknowledgment"),
+                }
+            }
+        })
+        .await??;
     }
     let input_name = options.input.as_deref().context("--input is required")?;
     let output_name = options.output.as_deref().context("--output is required")?;
@@ -170,6 +222,9 @@ async fn main() -> Result<()> {
             &Control::SerialSettings { baud: options.baud },
         )
         .await?;
+        if !pending_serial.is_empty() {
+            serial_tx.send(pending_serial).await?;
+        }
     } else if options.map_modem {
         bail!("--map-modem requires --serial");
     }

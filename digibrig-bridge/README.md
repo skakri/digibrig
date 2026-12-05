@@ -268,18 +268,38 @@ over a secure channel. `--map-modem` is experimental, depends on the virtual
 driver's wiring, and cannot key the router unless its service explicitly enables
 RTS/DTR. It has not been tested on Windows.
 
-### CAT PTT watchdog (development)
+### Serial teardown and CAT PTT watchdog (development)
+
+Control protocol version 3 uses length-delimited CBOR over the authenticated
+QUIC stream. Audio packets also carry version 3. Upgrade the router and every
+client together; older clients cannot connect to this version.
+
+Clients may register up to eight opaque serial teardown steps (1–256 bytes
+each, at most 2048 bytes total). The router sends them in order on session
+cleanup. The sequence should be safe to repeat: it can also run on an explicit
+request or after a lease expires, and then again on disconnect. A client that
+uses the lease must wait for the router to acknowledge that it is armed before
+sending any command that can key the radio, and refresh it before its 750 ms
+deadline. Raw serial clients remain responsible for their own PTT behavior.
+
+The desktop companion accepts repeatable `--teardown-hex` arguments, one
+hex-encoded serial step each. They register disconnect cleanup only; they do
+not monitor whether WSJT-X or another program using the virtual port is
+still running, and do not provide a PTT lease. Use commands appropriate for
+the configured radio and serial settings.
 
 The router advertises its CAT PTT watchdog in the authenticated handshake.
 When a capable client starts a CAT transmission, it supplies both the radio's
 key and unkey commands. The router retains the unkey command, requires lease
 refreshes, and sends unkey after 750 ms without a refresh or during session
-cleanup. A late refresh does not re-key the radio. Older clients can continue
-to use the existing serial interface; their raw CAT PTT commands are not
+cleanup. A late refresh does not re-key the radio. Desktop applications can continue
+to use the serial interface; their raw CAT PTT commands are not
 covered by this lease. A client must not use guarded CAT PTT unless the router
 advertises the capability.
 
 This is not a guarantee against router power loss, forced termination of the
 router process, serial failure, or a radio that ignores its CAT release command.
+If a serial write fails or times out after a partial command, retrying can send
+that command's prefix again; the bridge cannot tell how the radio interpreted it.
 The updated router and a capable client need to be deployed and tested with a
 dummy load before relying on this path for transmission.

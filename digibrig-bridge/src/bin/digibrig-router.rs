@@ -152,6 +152,7 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
         &Control::Ready {
             version: PROTOCOL_VERSION,
             cat_ptt_watchdog: true,
+            teardown_watchdog: true,
         },
     )
     .await
@@ -175,6 +176,18 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
                 }
                 message = control_messages.recv() => match message.context("control reader stopped")?? {
                     Control::Serial { bytes } => {
+                        // A delayed command must not race past an expired teardown lease.
+                        if cat_ptt.expire(&mut serial, Instant::now()).await? {
+                            let state = if cat_ptt.has_registered_teardown() {
+                                Control::TeardownState { armed: false }
+                            } else {
+                                Control::CatPttState { keyed: false }
+                            };
+                            time::timeout(Duration::from_millis(150), write_control(&mut control_out, &state)).await??;
+                        }
+                        if cat_ptt.teardown_requires_rearm() {
+                            bail!("teardown lease expired; rearm before sending serial data");
+                        }
                         time::timeout(Duration::from_millis(150), serial.write_all(&bytes)).await??;
                         if options.verbose { eprintln!("serial TX: {} bytes", bytes.len()); }
                     },
@@ -187,6 +200,19 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
                         cat_ptt.release(&mut serial).await?;
                         time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: false })).await??;
                     },
+                    Control::TeardownRegister { steps } => {
+                        cat_ptt.register_teardown(steps)?;
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::TeardownState { armed: false })).await??;
+                    }
+                    Control::TeardownArm => {
+                        cat_ptt.arm_registered(Instant::now())?;
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::TeardownState { armed: true })).await??;
+                    }
+                    Control::TeardownKeepalive => cat_ptt.refresh(Instant::now()),
+                    Control::TeardownRun => {
+                        cat_ptt.run_registered(&mut serial, Instant::now()).await?;
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::TeardownState { armed: false })).await??;
+                    }
                     Control::SetLines { rts, dtr } => {
                         if (rts || dtr) && !options.allow_ptt { bail!("remote RTS/DTR control is disabled"); }
                         serial.write_request_to_send(rts)?;
@@ -199,7 +225,12 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
                 _ = expiry.tick() => {
                     if cat_ptt.expire(&mut serial, Instant::now()).await? {
                         eprintln!("CAT PTT lease expired; sent release command");
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: false })).await??;
+                        let state = if cat_ptt.has_registered_teardown() {
+                            Control::TeardownState { armed: false }
+                        } else {
+                            Control::CatPttState { keyed: false }
+                        };
+                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &state)).await??;
                     }
                     if ptt_lease.expire(Instant::now()) {
                         serial.write_request_to_send(false)?;
@@ -212,8 +243,11 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
             }
         }
     }.await;
-    if let Err(error) = cat_ptt.release(&mut serial).await {
-        eprintln!("CAT PTT release failed during cleanup: {error:#}");
+    for attempt in 1..=3 {
+        match cat_ptt.cleanup(&mut serial, Instant::now()).await {
+            Ok(()) => break,
+            Err(error) => eprintln!("CAT teardown cleanup attempt {attempt} failed: {error:#}"),
+        }
     }
     let _ = serial.write_request_to_send(false);
     let _ = serial.write_data_terminal_ready(false);

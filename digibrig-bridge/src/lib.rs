@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    io,
+    io::{self, Cursor},
     time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,7 +15,9 @@ pub mod jitter;
 pub mod playout;
 pub mod transport;
 
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
+pub const CONTROL_VERSION: u8 = 3;
+pub const CONTROL_MAGIC: [u8; 4] = *b"DBRG";
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 480;
 pub const PCM_BYTES: usize = FRAME_SAMPLES * 2;
@@ -52,8 +54,11 @@ pub enum Control {
         version: u8,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cat_ptt_watchdog: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        teardown_watchdog: bool,
     },
     Serial {
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     SetLines {
@@ -61,13 +66,25 @@ pub enum Control {
         dtr: bool,
     },
     CatPttStart {
+        #[serde(with = "serde_bytes")]
         on: Vec<u8>,
+        #[serde(with = "serde_bytes")]
         off: Vec<u8>,
     },
     CatPttKeepalive,
     CatPttStop,
     CatPttState {
         keyed: bool,
+    },
+    TeardownRegister {
+        #[serde(with = "byte_string_list")]
+        steps: Vec<Vec<u8>>,
+    },
+    TeardownArm,
+    TeardownKeepalive,
+    TeardownRun,
+    TeardownState {
+        armed: bool,
     },
     SerialSettings {
         baud: u32,
@@ -77,23 +94,64 @@ pub enum Control {
     },
 }
 
+mod byte_string_list {
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeSeq};
+
+    pub fn serialize<S: Serializer>(values: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+        for value in values {
+            sequence.serialize_element(serde_bytes::Bytes::new(value))?;
+        }
+        sequence.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<Vec<u8>>, D::Error> {
+        Vec::<serde_bytes::ByteBuf>::deserialize(deserializer).map(|values| {
+            values
+                .into_iter()
+                .map(serde_bytes::ByteBuf::into_vec)
+                .collect()
+        })
+    }
+}
+
+/// Versioned CBOR control frame: magic, control version, u32 length, payload.
 pub async fn write_control<W: AsyncWrite + Unpin>(
     writer: &mut W,
     message: &Control,
 ) -> io::Result<()> {
-    let payload = serde_json::to_vec(message).map_err(io::Error::other)?;
-    if payload.len() > MAX_CONTROL_FRAME {
+    let mut payload = Vec::new();
+    ciborium::ser::into_writer(message, &mut payload).map_err(io::Error::other)?;
+    if payload.is_empty() || payload.len() > MAX_CONTROL_FRAME {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "control frame too large",
         ));
     }
+    writer.write_all(&CONTROL_MAGIC).await?;
+    writer.write_u8(CONTROL_VERSION).await?;
     writer.write_u32(payload.len() as u32).await?;
     writer.write_all(&payload).await?;
     writer.flush().await
 }
 
 pub async fn read_control<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Control> {
+    let mut magic = [0; CONTROL_MAGIC.len()];
+    reader.read_exact(&mut magic).await?;
+    if magic != CONTROL_MAGIC {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid control protocol magic",
+        ));
+    }
+    if reader.read_u8().await? != CONTROL_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported control protocol version",
+        ));
+    }
     let len = reader.read_u32().await? as usize;
     if len == 0 || len > MAX_CONTROL_FRAME {
         return Err(io::Error::new(
@@ -103,7 +161,16 @@ pub async fn read_control<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Co
     }
     let mut payload = vec![0; len];
     reader.read_exact(&mut payload).await?;
-    serde_json::from_slice(&payload).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    let mut cursor = Cursor::new(payload.as_slice());
+    let message = ciborium::de::from_reader(&mut cursor)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if cursor.position() != payload.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing control data",
+        ));
+    }
+    Ok(message)
 }
 
 /// Independently compress each 10 ms PCM block, falling back to raw if larger.
@@ -158,29 +225,76 @@ mod tests {
     use tokio::io::{self, AsyncWriteExt};
 
     #[test]
-    fn capability_negotiation_is_compatible_with_older_ready_messages() {
-        let old = br#"{"type":"ready","version":2}"#;
+    fn capability_fields_default_to_false() {
+        #[derive(serde::Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum ReadyOnly {
+            Ready { version: u8 },
+        }
+        let mut bytes = Vec::new();
+        ciborium::ser::into_writer(
+            &ReadyOnly::Ready {
+                version: super::PROTOCOL_VERSION,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+        let decoded: Control = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(
-            serde_json::from_slice::<Control>(old).unwrap(),
+            decoded,
             Control::Ready {
                 version: super::PROTOCOL_VERSION,
                 cat_ptt_watchdog: false,
+                teardown_watchdog: false
             }
         );
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "type", rename_all = "snake_case")]
-        enum Legacy {
-            Ready { version: u8 },
+    }
+
+    #[test]
+    fn binary_fields_are_cbor_byte_strings() {
+        use ciborium::value::Value;
+        let messages = [
+            (
+                Control::Serial {
+                    bytes: vec![1, 2, 255],
+                },
+                "bytes",
+            ),
+            (
+                Control::CatPttStart {
+                    on: vec![1, 2],
+                    off: vec![3],
+                },
+                "on",
+            ),
+            (
+                Control::TeardownRegister {
+                    steps: vec![vec![0xfe, 0xfd], vec![7]],
+                },
+                "steps",
+            ),
+        ];
+        for (message, name) in messages {
+            let mut encoded = Vec::new();
+            ciborium::ser::into_writer(&message, &mut encoded).unwrap();
+            let value: Value = ciborium::de::from_reader(encoded.as_slice()).unwrap();
+            let Value::Map(map) = value else {
+                panic!("expected map")
+            };
+            let field = map
+                .into_iter()
+                .find(|(key, _)| key == &Value::Text(name.into()))
+                .unwrap()
+                .1;
+            if name == "steps" {
+                let Value::Array(steps) = field else {
+                    panic!("expected step list")
+                };
+                assert!(steps.iter().all(|step| matches!(step, Value::Bytes(_))));
+            } else {
+                assert!(matches!(field, Value::Bytes(_)));
+            }
         }
-        let modern = serde_json::to_vec(&Control::Ready {
-            version: super::PROTOCOL_VERSION,
-            cat_ptt_watchdog: true,
-        })
-        .unwrap();
-        assert!(matches!(
-            serde_json::from_slice::<Legacy>(&modern).unwrap(),
-            Legacy::Ready { version: 2 }
-        ));
     }
 
     #[test]
@@ -246,6 +360,8 @@ mod tests {
         };
         write_control(&mut sender, &message).await.unwrap();
         assert_eq!(read_control(&mut receiver).await.unwrap(), message);
+        sender.write_all(&super::CONTROL_MAGIC).await.unwrap();
+        sender.write_u8(super::CONTROL_VERSION).await.unwrap();
         sender.write_u32(u32::MAX).await.unwrap();
         assert_eq!(
             read_control(&mut receiver).await.unwrap_err().kind(),
