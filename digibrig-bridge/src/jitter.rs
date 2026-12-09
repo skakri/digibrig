@@ -74,6 +74,7 @@ impl JitterBuffer {
         }
         self.slots[index] = Some((sequence, frame));
         self.buffered += 1;
+        self.idle = 0;
         true
     }
 
@@ -83,11 +84,11 @@ impl JitterBuffer {
         if !self.primed {
             if self.buffered < self.target {
                 self.stats.rebuffering += 1;
-                if self.buffered == 0 {
-                    self.idle += 1;
-                    if self.idle >= IDLE_FRAMES {
-                        self.end_of_stream();
-                    }
+                // Count every silent wait, not only an empty buffer: a stream can end with a lost
+                // frame and fewer than `target` frames after it, which would otherwise never play.
+                self.idle += 1;
+                if self.idle >= IDLE_FRAMES {
+                    self.end_of_stream();
                 }
                 return None;
             }
@@ -122,6 +123,8 @@ impl JitterBuffer {
     /// The stream stopped rather than stalled: the next push starts a new one at its own sequence,
     /// and the gap that ended it no longer counts as jitter.
     fn end_of_stream(&mut self) {
+        self.slots.fill(None);
+        self.buffered = 0;
         self.next = None;
         self.target = self.target_before_gap;
         self.idle = 0;
@@ -142,6 +145,25 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::{IDLE_FRAMES, JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
+
+    #[test]
+    fn a_stream_ending_with_a_partial_buffer_still_resets() {
+        let mut jitter = JitterBuffer::default();
+        let frame = [5_u8; PCM_BYTES];
+        for seq in 0..10 {
+            assert!(jitter.push(seq, &frame));
+        }
+        assert!(jitter.push(11, &frame)); // frame 10 lost, then the stream ends
+        for _ in 0..10 {
+            assert!(jitter.next_frame().is_some());
+        }
+        for _ in 0..IDLE_FRAMES + 1 {
+            assert_eq!(jitter.next_frame(), None);
+        }
+        assert_eq!(jitter.target_frames(), 4);
+        assert!(jitter.push(500, &frame));
+        assert_eq!(jitter.stats().resyncs, 0);
+    }
 
     #[test]
     fn a_stopped_stream_restarts_without_growing_the_target() {
