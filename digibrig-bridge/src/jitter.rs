@@ -5,6 +5,7 @@ use crate::{PCM_BYTES, sequence_is_newer};
 const CAPACITY: usize = 16;
 const MIN_TARGET: usize = 2;
 const MAX_TARGET: usize = 12;
+const START_TARGET: usize = 4;
 const STABLE_FRAMES: u32 = 3_000;
 /// Empty ticks after which the stream counts as stopped (the app sends audio only while keyed).
 const IDLE_FRAMES: u32 = 30;
@@ -27,7 +28,6 @@ pub struct JitterBuffer {
     primed: bool,
     stable: u32,
     idle: u32,
-    target_before_gap: usize,
     stats: JitterStats,
 }
 
@@ -37,11 +37,10 @@ impl Default for JitterBuffer {
             slots: vec![None; CAPACITY],
             next: None,
             buffered: 0,
-            target: 4,
+            target: START_TARGET,
             primed: false,
             stable: 0,
             idle: 0,
-            target_before_gap: 4,
             stats: JitterStats::default(),
         }
     }
@@ -109,9 +108,6 @@ impl JitterBuffer {
             Some(frame)
         } else {
             self.stats.missing += 1;
-            if self.idle == 0 {
-                self.target_before_gap = self.target;
-            }
             self.idle += 1;
             self.target = (self.target + 1).min(MAX_TARGET);
             self.stable = 0;
@@ -120,13 +116,14 @@ impl JitterBuffer {
         }
     }
 
-    /// The stream stopped rather than stalled: the next push starts a new one at its own sequence,
-    /// and the gap that ended it no longer counts as jitter.
+    /// The stream stopped rather than stalled: the next push starts a new one at its own sequence.
+    /// Each FT8/FT4 transmission is shorter than STABLE_FRAMES, so a target raised by one
+    /// transmission's losses or resyncs would never come back down; start every stream afresh.
     fn end_of_stream(&mut self) {
         self.slots.fill(None);
         self.buffered = 0;
         self.next = None;
-        self.target = self.target_before_gap;
+        self.target = START_TARGET;
         self.idle = 0;
         self.stable = 0;
     }
@@ -145,6 +142,21 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::{IDLE_FRAMES, JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
+
+    #[test]
+    fn a_burst_that_resyncs_does_not_raise_the_next_streams_target() {
+        let mut jitter = JitterBuffer::default();
+        let frame = [5_u8; PCM_BYTES];
+        for seq in 0..100 {
+            jitter.push(seq, &frame); // a one-second burst after a phone stall
+        }
+        assert!(jitter.stats().resyncs > 0);
+        while jitter.next_frame().is_some() {}
+        for _ in 0..IDLE_FRAMES + 1 {
+            jitter.next_frame();
+        }
+        assert_eq!(jitter.target_frames(), 4);
+    }
 
     #[test]
     fn a_stream_ending_with_a_partial_buffer_still_resets() {
