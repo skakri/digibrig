@@ -13,6 +13,8 @@ start_service() {
         --certificate /etc/digirig/cert.pem \
         --private-key /etc/digirig/key.pem \
         --token-file /etc/digirig/token
+    # The router sends any pending CAT teardown before exiting; give it time.
+    procd_set_param term_timeout 15
     procd_set_param respawn 3600 5 5
     procd_set_param stderr 1
     procd_close_instance

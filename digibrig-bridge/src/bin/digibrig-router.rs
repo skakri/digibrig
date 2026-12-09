@@ -39,10 +39,11 @@ struct Options {
     token_file: PathBuf,
     #[arg(long, default_value = "/dev/ttyUSB0")]
     serial: String,
-    #[arg(long, default_value = "hw:0,0")]
+    #[arg(long, default_value = "hw:Device,0")]
     audio: String,
-    /// ALSA card containing the Digirig's Auto Gain Control switch.
-    #[arg(long, default_value = "0")]
+    /// ALSA card containing the Digirig's Auto Gain Control switch. By name: the index can
+    /// change when the Digirig re-enumerates.
+    #[arg(long, default_value = "Device")]
     mixer_card: String,
     #[arg(long, default_value_t = 9600)]
     baud: u32,
