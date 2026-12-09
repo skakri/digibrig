@@ -14,6 +14,8 @@ use digirig_bridge::{
 };
 use quinn::{Connection, rustls::pki_types::CertificateDer};
 use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::oneshot,
@@ -99,15 +101,29 @@ async fn main() -> Result<()> {
     // A teardown that could not be written (the serial adapter vanished) survives the session.
     // Retries reopen the port at the speed the client chose, not --baud.
     let mut pending = (CatPtt::default(), options.baud);
-    while let Some(incoming) = endpoint.accept().await {
+    // Stopping the service must end the session through its teardown, or a keyed radio stays keyed.
+    let (stop_tx, mut stop) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler");
+        tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+        let _ = stop_tx.send(true);
+    });
+    loop {
+        let incoming = tokio::select! {
+            incoming = endpoint.accept() => incoming,
+            _ = stop.changed() => break,
+        };
+        let Some(incoming) = incoming else { break };
         match incoming.await {
             Ok(connection) => {
-                if let Err(error) = session(connection, &token, &options, &mut pending).await {
+                if let Err(error) = session(connection, &token, &options, &mut pending, stop.clone()).await {
                     eprintln!("session ended: {error:#}");
                 }
             }
             Err(error) => eprintln!("connection failed: {error}"),
         }
+        if *stop.borrow() { break; }
     }
     Ok(())
 }
@@ -143,6 +159,7 @@ async fn session(
     token: &str,
     options: &Options,
     pending: &mut (CatPtt, u32),
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
     disable_auto_gain(&options.mixer_card).await?;
@@ -276,6 +293,7 @@ async fn session(
                     }
                 }
                 _ = connection.closed() => bail!("QUIC connection closed"),
+                _ = stop.changed() => bail!("service stopping"),
                 result = &mut audio_capture => { result??; bail!("audio capture stopped"); }
                 result = &mut audio_playback => { result??; bail!("audio playback stopped"); }
             }
