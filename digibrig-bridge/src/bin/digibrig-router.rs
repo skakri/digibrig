@@ -318,9 +318,10 @@ async fn session(
                     }
                     Control::SetLines { rts, dtr } => {
                         if (rts || dtr) && !options.allow_ptt { bail!("remote RTS/DTR control is disabled"); }
-                        serial.write_request_to_send(rts)?;
-                        serial.write_data_terminal_ready(dtr)?;
-                        ptt_lease.update(rts, dtr, Instant::now());
+                        if ptt_lease.update(rts, dtr, Instant::now()) {
+                            serial.write_request_to_send(rts)?;
+                            serial.write_data_terminal_ready(dtr)?;
+                        }
                     }
                     Control::SerialSettings { baud: new } if (300..=4_000_000).contains(&new) => {
                         serial.set_baud_rate(new)?;

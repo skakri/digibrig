@@ -26,18 +26,30 @@ pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
 /// Long enough to ride out Android starving a backgrounded app for about a second.
 pub const PTT_LEASE: Duration = Duration::from_millis(2_000);
 
-/// A keyed line must be refreshed; loss of control traffic expires the lease.
+/// A keyed line must be refreshed; loss of control traffic expires the lease. After an expiry a
+/// late heartbeat must not re-key: the client has to release the lines before keying again.
 #[derive(Default)]
-pub struct PttLease(Option<Instant>);
+pub struct PttLease {
+    deadline: Option<Instant>,
+    expired: bool,
+}
 
 impl PttLease {
-    pub fn update(&mut self, rts: bool, dtr: bool, now: Instant) {
-        self.0 = (rts || dtr).then_some(now + PTT_LEASE);
+    /// Returns false, leaving the lines released, if this would re-key an expired lease.
+    pub fn update(&mut self, rts: bool, dtr: bool, now: Instant) -> bool {
+        if !(rts || dtr) {
+            self.expired = false;
+        } else if self.expired {
+            return false;
+        }
+        self.deadline = (rts || dtr).then_some(now + PTT_LEASE);
+        true
     }
 
     pub fn expire(&mut self, now: Instant) -> bool {
-        if self.0.is_some_and(|deadline| now >= deadline) {
-            self.0 = None;
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.deadline = None;
+            self.expired = true;
             true
         } else {
             false
@@ -347,8 +359,10 @@ mod tests {
         assert!(!lease.expire(start + PTT_LEASE));
         assert!(lease.expire(start + PTT_LEASE + std::time::Duration::from_millis(500)));
         assert!(!lease.expire(start + PTT_LEASE + std::time::Duration::from_millis(501)));
-        lease.update(true, true, start);
-        lease.update(false, false, start);
+        assert!(!lease.update(true, false, start + PTT_LEASE * 2), "late heartbeat re-keyed");
+        assert!(lease.update(false, false, start + PTT_LEASE * 2));
+        assert!(lease.update(true, true, start));
+        assert!(lease.update(false, false, start));
         assert!(!lease.expire(start + PTT_LEASE));
     }
 
