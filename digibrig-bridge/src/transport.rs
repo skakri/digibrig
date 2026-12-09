@@ -38,6 +38,9 @@ pub fn server_endpoint(
     transport.max_concurrent_uni_streams(0_u8.into());
     transport.max_concurrent_bidi_streams(1_u8.into());
     transport.max_idle_timeout(Some(Duration::from_secs(5).try_into()?));
+    // Sessions run one at a time; a flood of queued handshakes must not exhaust router memory.
+    config.max_incoming(8);
+    config.incoming_buffer_size_total(1 << 20);
     Ok(Endpoint::server(config, address)?)
 }
 
