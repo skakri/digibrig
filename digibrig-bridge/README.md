@@ -37,7 +37,7 @@ ssh root@192.168.1.158 "amixer -c 0 sget 'Auto Gain Control'"
 ```
 
 The router denies remote RTS/DTR assertions unless explicitly started with
-`--allow-ptt`. A line assertion must be refreshed every 750 ms; otherwise it is
+`--allow-ptt`. A line assertion must be refreshed every 2 s; otherwise it is
 released. Disconnect and process-error handling also attempts to release both
 lines. Physical PTT behavior, including adapter-open transients and process
 crashes, has **not** been verified. CAT serial commands can themselves key some
@@ -281,7 +281,7 @@ each, at most 2048 bytes total). The router sends them in order on session
 cleanup. The sequence should be safe to repeat: it can also run on an explicit
 request or after a lease expires, and then again on disconnect. A client that
 uses the lease must wait for the router to acknowledge that it is armed before
-sending any command that can key the radio, and refresh it before its 750 ms
+sending any command that can key the radio, and refresh it before its 2 s
 deadline. Raw serial clients remain responsible for their own PTT behavior.
 
 The desktop companion accepts repeatable `--teardown-hex` arguments, one
@@ -293,7 +293,7 @@ the configured radio and serial settings.
 The router advertises its CAT PTT watchdog in the authenticated handshake.
 When a capable client starts a CAT transmission, it supplies both the radio's
 key and unkey commands. The router retains the unkey command, requires lease
-refreshes, and sends unkey after 750 ms without a refresh or during session
+refreshes, and sends unkey after 2 s without a refresh or during session
 cleanup. A late refresh does not re-key the radio. Desktop applications can continue
 to use the serial interface; their raw CAT PTT commands are not
 covered by this lease. A client must not use guarded CAT PTT unless the router
