@@ -99,9 +99,7 @@ async fn main() -> Result<()> {
             }
         }
     };
-    // A teardown that could not be written (the serial adapter vanished) survives the session.
-    // Retries reopen the port at the speed the client chose, not --baud.
-    let mut pending = (CatPtt::default(), options.baud);
+    let mut pending = PendingTeardown::new(options.baud);
     // Stopping the service must end the session through its teardown, or a keyed radio stays keyed.
     let (stop_tx, mut stop) = watch::channel(false);
     tokio::spawn(async move {
@@ -112,25 +110,13 @@ async fn main() -> Result<()> {
     });
     let mut retry = time::interval(Duration::from_millis(500));
     retry.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    // Every open pulses RTS (hardware PTT). If the port opens but the teardown write keeps
-    // failing, slow down instead of keying the radio at 2 Hz.
-    let mut write_failures = 0_u32;
-    let mut quiet_until = Instant::now();
     loop {
         let incoming = tokio::select! {
             incoming = endpoint.accept() => incoming,
             _ = stop.changed() => break,
             // The adapter may stay off USB for longer than any client waits; keep trying without one.
-            _ = retry.tick(), if pending.0.is_armed() => {
-                if Instant::now() < quiet_until { continue; }
-                if send_pending_teardown(&mut pending, &options).await {
-                    write_failures += 1;
-                    if write_failures >= 5 {
-                        quiet_until = Instant::now() + Duration::from_secs(30);
-                    }
-                } else {
-                    write_failures = 0;
-                }
+            _ = retry.tick(), if pending.ptt.is_armed() => {
+                pending.retry(&options).await;
                 continue;
             }
         };
@@ -146,11 +132,11 @@ async fn main() -> Result<()> {
         if *stop.borrow() { break; }
     }
     for _ in 0..6 {
-        if !pending.0.is_armed() { break; }
-        send_pending_teardown(&mut pending, &options).await;
+        if !pending.ptt.is_armed() || pending.backing_off() { break; }
+        pending.retry(&options).await;
         time::sleep(Duration::from_millis(500)).await;
     }
-    if pending.0.is_armed() {
+    if pending.ptt.is_armed() {
         eprintln!("exiting with a CAT teardown that could not be sent");
     }
     Ok(())
@@ -165,18 +151,48 @@ fn open_serial(options: &Options, baud: u32) -> Result<SerialStream> {
     Ok(serial)
 }
 
-/// Returns true if the port opened but the teardown could not be written.
-async fn send_pending_teardown(pending: &mut (CatPtt, u32), options: &Options) -> bool {
-    let Ok(mut serial) = open_serial(options, pending.1) else { return false };
-    match pending.0.release(&mut serial).await {
-        Ok(()) => {
-            eprintln!("CAT teardown sent after the serial port came back");
-            false
+/// A CAT teardown that could not be written (the serial adapter vanished) outlives its session.
+/// Retries reopen the port at the speed the client chose, not --baud.
+struct PendingTeardown {
+    ptt: CatPtt,
+    baud: u32,
+    write_failures: u32,
+    quiet_until: Instant,
+}
+
+impl PendingTeardown {
+    fn new(baud: u32) -> Self {
+        Self { ptt: CatPtt::default(), baud, write_failures: 0, quiet_until: Instant::now() }
+    }
+
+    /// Every open pulses RTS (hardware PTT). Once the port has opened but the write failed five
+    /// times, retry every 30 s instead of keying the radio at 2 Hz. A port that does not open
+    /// leaves the count alone, so a flapping adapter still backs off.
+    fn backing_off(&self) -> bool {
+        self.write_failures >= 5
+    }
+
+    async fn retry(&mut self, options: &Options) {
+        if Instant::now() < self.quiet_until { return; }
+        let Ok(mut serial) = open_serial(options, self.baud) else { return };
+        match self.ptt.release(&mut serial).await {
+            Ok(()) => {
+                eprintln!("CAT teardown sent after the serial port came back");
+                self.sent();
+            }
+            Err(error) => {
+                eprintln!("CAT teardown retry failed: {error:#}");
+                self.write_failures += 1;
+                if self.backing_off() {
+                    self.quiet_until = Instant::now() + Duration::from_secs(30);
+                }
+            }
         }
-        Err(error) => {
-            eprintln!("CAT teardown retry failed: {error:#}");
-            true
-        }
+    }
+
+    fn sent(&mut self) {
+        self.write_failures = 0;
+        self.quiet_until = Instant::now();
     }
 }
 
@@ -184,14 +200,15 @@ async fn session(
     connection: Connection,
     token: &str,
     options: &Options,
-    pending: &mut (CatPtt, u32),
+    pending: &mut PendingTeardown,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
-    let mut baud = pending.1;
+    let mut baud = pending.baud;
     let mut serial = open_serial(options, baud)?;
-    if pending.0.is_armed() {
-        pending.0.release(&mut serial).await.context("send CAT teardown left from the previous session")?;
+    if pending.ptt.is_armed() {
+        pending.ptt.release(&mut serial).await.context("send CAT teardown left from the previous session")?;
+        pending.sent();
         eprintln!("sent CAT teardown left from the previous session");
     }
     disable_auto_gain(&options.mixer_card).await?;
@@ -336,12 +353,17 @@ async fn session(
     control_reader.abort();
     audio_capture.abort();
     audio_playback.abort();
+    // Dropping the tasks kills arecord/aplay; wait for that before the next session opens the card.
+    // A handle the select above already completed must not be polled again.
+    if !audio_capture.is_finished() { let _ = audio_capture.await; }
+    if !audio_playback.is_finished() { let _ = audio_playback.await; }
     connection.close(0_u32.into(), b"session ended");
     if cat_ptt.is_armed() {
         eprintln!("CAT teardown pending; retrying until the serial port comes back");
-        pending.0 = cat_ptt;
+        pending.ptt = cat_ptt;
+        pending.sent();
     }
-    pending.1 = baud;
+    pending.baud = baud;
     result
 }
 
