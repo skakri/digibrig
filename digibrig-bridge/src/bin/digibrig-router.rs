@@ -428,7 +428,9 @@ async fn play_audio(
     let _ = ready.send(());
     let mut playout = Playout::new(correct_clock);
     let mut playback_clock = time::interval(Duration::from_millis(10));
-    playback_clock.set_missed_tick_behavior(time::MissedTickBehavior::Burst);
+    // Skip, not Burst: catching up a stall would queue the missed blocks in aplay's pipe, and
+    // that extra latency would stay for the rest of the session.
+    playback_clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut stats_clock = time::interval(Duration::from_secs(30));
     let mut mono = [0_i16; FRAME_SAMPLES];
     let mut stereo = [0_u8; PCM_BYTES * 2];
