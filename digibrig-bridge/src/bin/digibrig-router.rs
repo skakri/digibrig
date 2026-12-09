@@ -97,7 +97,8 @@ async fn main() -> Result<()> {
         }
     };
     // A teardown that could not be written (the serial adapter vanished) survives the session.
-    let mut pending = CatPtt::default();
+    // Retries reopen the port at the speed the client chose, not --baud.
+    let mut pending = (CatPtt::default(), options.baud);
     while let Some(incoming) = endpoint.accept().await {
         match incoming.await {
             Ok(connection) => {
@@ -111,8 +112,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn open_serial(options: &Options) -> Result<SerialStream> {
-    let mut serial = tokio_serial::new(&options.serial, options.baud)
+fn open_serial(options: &Options, baud: u32) -> Result<SerialStream> {
+    let mut serial = tokio_serial::new(&options.serial, baud)
         .dtr_on_open(false)
         .open_native_async()?;
     serial.write_request_to_send(false)?;
@@ -122,10 +123,10 @@ fn open_serial(options: &Options) -> Result<SerialStream> {
 
 /// Keep retrying a teardown that failed because the serial adapter dropped off USB:
 /// it usually re-enumerates within a few seconds, and the radio may still be keyed.
-async fn retry_teardown(cat_ptt: &mut CatPtt, options: &Options) {
+async fn retry_teardown(cat_ptt: &mut CatPtt, options: &Options, baud: u32) {
     for _ in 0..20 {
         time::sleep(Duration::from_millis(500)).await;
-        let Ok(mut serial) = open_serial(options) else { continue };
+        let Ok(mut serial) = open_serial(options, baud) else { continue };
         match cat_ptt.release(&mut serial).await {
             Ok(()) => {
                 eprintln!("CAT teardown sent after the serial port came back");
@@ -141,13 +142,14 @@ async fn session(
     connection: Connection,
     token: &str,
     options: &Options,
-    pending: &mut CatPtt,
+    pending: &mut (CatPtt, u32),
 ) -> Result<()> {
     let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
     disable_auto_gain(&options.mixer_card).await?;
-    let mut serial = open_serial(options)?;
-    if pending.is_armed() {
-        pending.release(&mut serial).await.context("send CAT teardown left from the previous session")?;
+    let mut baud = pending.1;
+    let mut serial = open_serial(options, baud)?;
+    if pending.0.is_armed() {
+        pending.0.release(&mut serial).await.context("send CAT teardown left from the previous session")?;
         eprintln!("sent CAT teardown left from the previous session");
     }
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
@@ -252,7 +254,10 @@ async fn session(
                         serial.write_data_terminal_ready(dtr)?;
                         ptt_lease.update(rts, dtr, Instant::now());
                     }
-                    Control::SerialSettings { baud } if (300..=4_000_000).contains(&baud) => serial.set_baud_rate(baud)?,
+                    Control::SerialSettings { baud: new } if (300..=4_000_000).contains(&new) => {
+                        serial.set_baud_rate(new)?;
+                        baud = new;
+                    }
                     _ => bail!("unexpected control message"),
                 },
                 _ = expiry.tick() => {
@@ -290,9 +295,10 @@ async fn session(
     connection.close(0_u32.into(), b"session ended");
     if cat_ptt.is_armed() {
         drop(serial);
-        retry_teardown(&mut cat_ptt, options).await;
-        if cat_ptt.is_armed() { *pending = cat_ptt; }
+        retry_teardown(&mut cat_ptt, options, baud).await;
+        if cat_ptt.is_armed() { pending.0 = cat_ptt; }
     }
+    pending.1 = baud;
     result
 }
 
