@@ -275,18 +275,13 @@ async fn session(
                 read = serial.read(&mut buf) => {
                     let n = read?;
                     if n == 0 { bail!("serial port closed"); }
-                    time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::Serial { bytes: buf[..n].to_vec() })).await??;
+                    reply(&mut control_out, &Control::Serial { bytes: buf[..n].to_vec() }).await?;
                 }
                 message = control_messages.recv() => match message.context("control reader stopped")?? {
                     Control::Serial { bytes } => {
                         // A delayed command must not race past an expired teardown lease.
                         if cat_ptt.expire(&mut serial, Instant::now()).await? {
-                            let state = if cat_ptt.has_registered_teardown() {
-                                Control::TeardownState { armed: false }
-                            } else {
-                                Control::CatPttState { keyed: false }
-                            };
-                            time::timeout(Duration::from_millis(150), write_control(&mut control_out, &state)).await??;
+                            reply(&mut control_out, &released_state(&cat_ptt)).await?;
                         }
                         if cat_ptt.teardown_requires_rearm() {
                             bail!("teardown lease expired; rearm before sending serial data");
@@ -296,25 +291,25 @@ async fn session(
                     },
                     Control::CatPttStart { on, off } => {
                         cat_ptt.start(&mut serial, &on, off, Instant::now()).await?;
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: true })).await??;
+                        reply(&mut control_out, &Control::CatPttState { keyed: true }).await?;
                     }
                     Control::CatPttKeepalive => cat_ptt.refresh(Instant::now()),
                     Control::CatPttStop => {
                         cat_ptt.release(&mut serial).await?;
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::CatPttState { keyed: false })).await??;
+                        reply(&mut control_out, &Control::CatPttState { keyed: false }).await?;
                     },
                     Control::TeardownRegister { steps } => {
                         cat_ptt.register_teardown(steps)?;
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::TeardownState { armed: false })).await??;
+                        reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
                     Control::TeardownArm => {
                         cat_ptt.arm_registered(Instant::now())?;
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::TeardownState { armed: true })).await??;
+                        reply(&mut control_out, &Control::TeardownState { armed: true }).await?;
                     }
                     Control::TeardownKeepalive => cat_ptt.refresh(Instant::now()),
                     Control::TeardownRun => {
                         cat_ptt.run_registered(&mut serial, Instant::now()).await?;
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &Control::TeardownState { armed: false })).await??;
+                        reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
                     Control::SetLines { rts, dtr } => {
                         if (rts || dtr) && !options.allow_ptt { bail!("remote RTS/DTR control is disabled"); }
@@ -332,12 +327,7 @@ async fn session(
                 _ = expiry.tick() => {
                     if cat_ptt.expire(&mut serial, Instant::now()).await? {
                         eprintln!("CAT PTT lease expired; sent release command");
-                        let state = if cat_ptt.has_registered_teardown() {
-                            Control::TeardownState { armed: false }
-                        } else {
-                            Control::CatPttState { keyed: false }
-                        };
-                        time::timeout(Duration::from_millis(150), write_control(&mut control_out, &state)).await??;
+                        reply(&mut control_out, &released_state(&cat_ptt)).await?;
                     }
                     if ptt_lease.expire(Instant::now()) {
                         serial.write_request_to_send(false)?;
@@ -373,6 +363,21 @@ async fn session(
     }
     pending.baud = baud;
     result
+}
+
+/// Control replies must not stall the session loop behind a slow client.
+async fn reply<W: tokio::io::AsyncWrite + Unpin>(out: &mut W, message: &Control) -> Result<()> {
+    time::timeout(Duration::from_millis(150), write_control(out, message)).await??;
+    Ok(())
+}
+
+/// What the client is told when the router released CAT PTT on its own (lease expiry).
+fn released_state(cat_ptt: &CatPtt) -> Control {
+    if cat_ptt.has_registered_teardown() {
+        Control::TeardownState { armed: false }
+    } else {
+        Control::CatPttState { keyed: false }
+    }
 }
 
 async fn disable_auto_gain(card: &str) -> Result<()> {
