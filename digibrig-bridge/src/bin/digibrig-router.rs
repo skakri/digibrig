@@ -112,13 +112,25 @@ async fn main() -> Result<()> {
     });
     let mut retry = time::interval(Duration::from_millis(500));
     retry.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    // Every open pulses RTS (hardware PTT). If the port opens but the teardown write keeps
+    // failing, slow down instead of keying the radio at 2 Hz.
+    let mut write_failures = 0_u32;
+    let mut quiet_until = Instant::now();
     loop {
         let incoming = tokio::select! {
             incoming = endpoint.accept() => incoming,
             _ = stop.changed() => break,
             // The adapter may stay off USB for longer than any client waits; keep trying without one.
             _ = retry.tick(), if pending.0.is_armed() => {
-                send_pending_teardown(&mut pending, &options).await;
+                if Instant::now() < quiet_until { continue; }
+                if send_pending_teardown(&mut pending, &options).await {
+                    write_failures += 1;
+                    if write_failures >= 5 {
+                        quiet_until = Instant::now() + Duration::from_secs(30);
+                    }
+                } else {
+                    write_failures = 0;
+                }
                 continue;
             }
         };
@@ -153,11 +165,18 @@ fn open_serial(options: &Options, baud: u32) -> Result<SerialStream> {
     Ok(serial)
 }
 
-async fn send_pending_teardown(pending: &mut (CatPtt, u32), options: &Options) {
-    let Ok(mut serial) = open_serial(options, pending.1) else { return };
+/// Returns true if the port opened but the teardown could not be written.
+async fn send_pending_teardown(pending: &mut (CatPtt, u32), options: &Options) -> bool {
+    let Ok(mut serial) = open_serial(options, pending.1) else { return false };
     match pending.0.release(&mut serial).await {
-        Ok(()) => eprintln!("CAT teardown sent after the serial port came back"),
-        Err(error) => eprintln!("CAT teardown retry failed: {error:#}"),
+        Ok(()) => {
+            eprintln!("CAT teardown sent after the serial port came back");
+            false
+        }
+        Err(error) => {
+            eprintln!("CAT teardown retry failed: {error:#}");
+            true
+        }
     }
 }
 
