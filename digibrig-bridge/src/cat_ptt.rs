@@ -25,34 +25,6 @@ pub struct CatPtt {
 }
 
 impl CatPtt {
-    /// Arm the off command before writing the on command, so partial writes are cleaned up.
-    pub async fn start<W: AsyncWrite + Unpin>(
-        &mut self,
-        serial: &mut W,
-        on: &[u8],
-        off: Vec<u8>,
-        now: Instant,
-    ) -> Result<()> {
-        if self.off.is_some() || self.registered.is_some() {
-            bail!("CAT PTT lease already active or teardown registered");
-        }
-        if on.is_empty()
-            || on.len() > MAX_COMMAND_BYTES
-            || off.is_empty()
-            || off.len() > MAX_COMMAND_BYTES
-        {
-            bail!("invalid CAT PTT command length");
-        }
-        self.off = Some(vec![off]);
-        self.off_step = 0;
-        self.deadline = Some(now + PTT_LEASE);
-        write_command(serial, on).await.context("send CAT PTT on")
-    }
-
-    pub fn has_registered_teardown(&self) -> bool {
-        self.registered.is_some()
-    }
-
     pub fn is_armed(&self) -> bool {
         self.off.is_some()
     }
@@ -189,17 +161,12 @@ mod tests {
     use tokio::io::{self as tokio_io, AsyncReadExt, AsyncWrite};
 
     #[tokio::test]
-    async fn expiry_and_disconnect_write_the_original_off_command() {
+    async fn expiry_writes_the_teardown_and_a_late_heartbeat_does_not_rearm() {
         let (mut serial, mut radio) = tokio_io::duplex(32);
         let mut lease = CatPtt::default();
         let now = Instant::now();
-        lease
-            .start(&mut serial, &[1, 2], vec![3, 4], now)
-            .await
-            .unwrap();
-        let mut bytes = [0; 2];
-        radio.read_exact(&mut bytes).await.unwrap();
-        assert_eq!(bytes, [1, 2]);
+        lease.register_teardown(vec![vec![3, 4]]).unwrap();
+        lease.arm_registered(now).unwrap();
         lease.refresh(now + PTT_LEASE / 2);
         assert!(!lease.expire(&mut serial, now + PTT_LEASE).await.unwrap());
         assert!(
@@ -208,22 +175,17 @@ mod tests {
                 .await
                 .unwrap()
         );
+        let mut bytes = [0; 2];
         radio.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, [3, 4]);
         lease.refresh(now + PTT_LEASE * 2);
+        assert!(!lease.is_armed());
         assert!(
             !lease
                 .expire(&mut serial, now + PTT_LEASE * 3)
                 .await
                 .unwrap()
         );
-        lease.start(&mut serial, &[5], vec![6], now).await.unwrap();
-        let mut byte = [0];
-        radio.read_exact(&mut byte).await.unwrap();
-        assert_eq!(byte, [5]);
-        lease.release(&mut serial).await.unwrap();
-        radio.read_exact(&mut byte).await.unwrap();
-        assert_eq!(byte, [6]);
     }
 
     struct BrokenWriter;
@@ -244,28 +206,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_key_write_retains_off_command_for_cleanup() {
+    async fn failed_teardown_write_stays_armed_for_cleanup() {
         let mut lease = CatPtt::default();
         let now = Instant::now();
-        assert!(
-            lease
-                .start(&mut BrokenWriter, &[1], vec![2], now)
-                .await
-                .is_err()
-        );
+        assert!(lease.register_teardown(vec![vec![0; MAX_COMMAND_BYTES + 1]]).is_err());
+        lease.register_teardown(vec![vec![2]]).unwrap();
+        lease.arm_registered(now).unwrap();
+        assert!(lease.release(&mut BrokenWriter).await.is_err());
+        assert!(lease.is_armed());
         let (mut serial, mut radio) = tokio_io::duplex(8);
-        assert!(lease.start(&mut serial, &[1], vec![2], now).await.is_err());
         lease.release(&mut serial).await.unwrap();
         let mut byte = [0];
         radio.read_exact(&mut byte).await.unwrap();
         assert_eq!(byte, [2]);
-        assert!(lease.start(&mut serial, &[], vec![2], now).await.is_err());
-        assert!(
-            lease
-                .start(&mut serial, &[1], vec![0; MAX_COMMAND_BYTES + 1], now)
-                .await
-                .is_err()
-        );
     }
     #[tokio::test]
     async fn registered_sequence_requires_arm_and_runs_on_disconnect_even_when_disarmed() {

@@ -78,17 +78,6 @@ pub enum Control {
         rts: bool,
         dtr: bool,
     },
-    CatPttStart {
-        #[serde(with = "serde_bytes")]
-        on: Vec<u8>,
-        #[serde(with = "serde_bytes")]
-        off: Vec<u8>,
-    },
-    CatPttKeepalive,
-    CatPttStop,
-    CatPttState {
-        keyed: bool,
-    },
     TeardownRegister {
         #[serde(with = "byte_string_list")]
         steps: Vec<Vec<u8>>,
@@ -272,13 +261,6 @@ mod tests {
                     bytes: vec![1, 2, 255],
                 },
                 "bytes",
-            ),
-            (
-                Control::CatPttStart {
-                    on: vec![1, 2],
-                    off: vec![3],
-                },
-                "on",
             ),
             (
                 Control::TeardownRegister {

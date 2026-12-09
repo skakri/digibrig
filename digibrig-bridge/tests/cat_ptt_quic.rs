@@ -56,9 +56,6 @@ async fn fixture() -> (
         loop {
             tokio::select! {
                 message = messages.recv() => match message {
-                    Some(Ok(Control::CatPttStart { on, off })) => lease.start(&mut serial, &on, off, Instant::now()).await.unwrap(),
-                    Some(Ok(Control::CatPttKeepalive)) => lease.refresh(Instant::now()),
-                    Some(Ok(Control::CatPttStop)) => lease.release(&mut serial).await.unwrap(),
                     Some(Ok(Control::TeardownRegister { steps })) => {
                         lease.register_teardown(steps).unwrap();
                         protocol::write_control(&mut send, &Control::TeardownState { armed: false }).await.unwrap();
@@ -148,63 +145,6 @@ async fn armed_teardown_expires_without_a_heartbeat() {
     task.await.unwrap();
 }
 
-#[tokio::test]
-async fn client_disconnection_sends_cat_unkey() {
-    let (_endpoint, connection, mut send, _receive, mut radio, task) = fixture().await;
-    protocol::write_control(
-        &mut send,
-        &Control::CatPttStart {
-            on: vec![1, 2],
-            off: vec![3, 4],
-        },
-    )
-    .await
-    .unwrap();
-    let mut bytes = [0; 2];
-    time::timeout(Duration::from_secs(4), radio.read_exact(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(bytes, [1, 2]);
-    connection.close(0_u32.into(), b"client disappeared");
-    time::timeout(Duration::from_secs(4), radio.read_exact(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(bytes, [3, 4]);
-    task.await.unwrap();
-}
-
-#[tokio::test]
-async fn vanished_client_without_close_expires_the_lease() {
-    let (_endpoint, connection, mut send, _receive, mut radio, task) = fixture().await;
-    protocol::write_control(
-        &mut send,
-        &Control::CatPttStart {
-            on: vec![1],
-            off: vec![2],
-        },
-    )
-    .await
-    .unwrap();
-    let mut byte = [0];
-    time::timeout(Duration::from_secs(4), radio.read_exact(&mut byte))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(byte, [1]);
-    // Keep QUIC open but send no refresh, as when a client process stops running.
-    time::timeout(Duration::from_secs(4), radio.read_exact(&mut byte))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(byte, [2]);
-    connection.close(0_u32.into(), b"done");
-    task.await.unwrap();
-}
-
-// The test harness launches this test in a separate process so the parent can
-// SIGKILL it without affecting the simulated router.
 #[tokio::test]
 async fn child_client_for_kill_test() {
     let Ok(address) = std::env::var("DIGIBRIG_TEST_SERVER") else {
