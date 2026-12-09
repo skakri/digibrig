@@ -23,7 +23,8 @@ pub const FRAME_SAMPLES: usize = 480;
 pub const PCM_BYTES: usize = FRAME_SAMPLES * 2;
 pub const AUDIO_HEADER_BYTES: usize = 6;
 pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
-pub const PTT_LEASE: Duration = Duration::from_millis(750);
+/// Long enough to ride out Android starving a backgrounded app for about a second.
+pub const PTT_LEASE: Duration = Duration::from_millis(2_000);
 
 /// A keyed line must be refreshed; loss of control traffic expires the lease.
 #[derive(Default)]

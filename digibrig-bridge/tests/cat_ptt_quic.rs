@@ -108,7 +108,7 @@ async fn registered_teardown_runs_in_order_on_disconnect() {
     );
     connection.close(0_u32.into(), b"client disappeared");
     let mut bytes = [0; 4];
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut bytes))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut bytes))
         .await
         .unwrap()
         .unwrap();
@@ -139,7 +139,7 @@ async fn armed_teardown_expires_without_a_heartbeat() {
         Control::TeardownState { armed: true }
     );
     let mut bytes = [0; 2];
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut bytes))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut bytes))
         .await
         .unwrap()
         .unwrap();
@@ -161,13 +161,13 @@ async fn client_disconnection_sends_cat_unkey() {
     .await
     .unwrap();
     let mut bytes = [0; 2];
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut bytes))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut bytes))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(bytes, [1, 2]);
     connection.close(0_u32.into(), b"client disappeared");
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut bytes))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut bytes))
         .await
         .unwrap()
         .unwrap();
@@ -188,13 +188,13 @@ async fn vanished_client_without_close_expires_the_lease() {
     .await
     .unwrap();
     let mut byte = [0];
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut byte))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut byte))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(byte, [1]);
     // Keep QUIC open but send no refresh, as when a client process stops running.
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut byte))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut byte))
         .await
         .unwrap()
         .unwrap();
@@ -326,7 +326,7 @@ async fn killed_client_is_unkeyed_without_a_close_message() {
     assert_eq!(byte, [0x11]);
     child.kill().unwrap();
     let _ = child.wait();
-    time::timeout(Duration::from_secs(2), radio.read_exact(&mut byte))
+    time::timeout(Duration::from_secs(4), radio.read_exact(&mut byte))
         .await
         .unwrap()
         .unwrap();
