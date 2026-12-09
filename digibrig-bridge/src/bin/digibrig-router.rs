@@ -19,7 +19,7 @@ use tokio::{
     sync::oneshot,
     time,
 };
-use tokio_serial::{SerialPort, SerialPortBuilderExt};
+use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
 
 #[cfg(all(feature = "jemalloc", target_os = "linux", target_arch = "arm"))]
 #[global_allocator]
@@ -96,10 +96,12 @@ async fn main() -> Result<()> {
             }
         }
     };
+    // A teardown that could not be written (the serial adapter vanished) survives the session.
+    let mut pending = CatPtt::default();
     while let Some(incoming) = endpoint.accept().await {
         match incoming.await {
             Ok(connection) => {
-                if let Err(error) = session(connection, &token, &options).await {
+                if let Err(error) = session(connection, &token, &options, &mut pending).await {
                     eprintln!("session ended: {error:#}");
                 }
             }
@@ -109,14 +111,45 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn session(connection: Connection, token: &str, options: &Options) -> Result<()> {
-    let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
-    disable_auto_gain(&options.mixer_card).await?;
+fn open_serial(options: &Options) -> Result<SerialStream> {
     let mut serial = tokio_serial::new(&options.serial, options.baud)
         .dtr_on_open(false)
         .open_native_async()?;
     serial.write_request_to_send(false)?;
     serial.write_data_terminal_ready(false)?;
+    Ok(serial)
+}
+
+/// Keep retrying a teardown that failed because the serial adapter dropped off USB:
+/// it usually re-enumerates within a few seconds, and the radio may still be keyed.
+async fn retry_teardown(cat_ptt: &mut CatPtt, options: &Options) {
+    for _ in 0..20 {
+        time::sleep(Duration::from_millis(500)).await;
+        let Ok(mut serial) = open_serial(options) else { continue };
+        match cat_ptt.release(&mut serial).await {
+            Ok(()) => {
+                eprintln!("CAT teardown sent after the serial port came back");
+                return;
+            }
+            Err(error) => eprintln!("CAT teardown retry failed: {error:#}"),
+        }
+    }
+    eprintln!("CAT teardown still pending; sending it when the next session opens the serial port");
+}
+
+async fn session(
+    connection: Connection,
+    token: &str,
+    options: &Options,
+    pending: &mut CatPtt,
+) -> Result<()> {
+    let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
+    disable_auto_gain(&options.mixer_card).await?;
+    let mut serial = open_serial(options)?;
+    if pending.is_armed() {
+        pending.release(&mut serial).await.context("send CAT teardown left from the previous session")?;
+        eprintln!("sent CAT teardown left from the previous session");
+    }
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
     let (playback_ready, playback_started) = oneshot::channel();
     let mut audio_playback = tokio::spawn(play_audio(
@@ -255,6 +288,11 @@ async fn session(connection: Connection, token: &str, options: &Options) -> Resu
     audio_capture.abort();
     audio_playback.abort();
     connection.close(0_u32.into(), b"session ended");
+    if cat_ptt.is_armed() {
+        drop(serial);
+        retry_teardown(&mut cat_ptt, options).await;
+        if cat_ptt.is_armed() { *pending = cat_ptt; }
+    }
     result
 }
 
