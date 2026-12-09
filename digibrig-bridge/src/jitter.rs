@@ -6,6 +6,8 @@ const CAPACITY: usize = 16;
 const MIN_TARGET: usize = 2;
 const MAX_TARGET: usize = 12;
 const STABLE_FRAMES: u32 = 3_000;
+/// Empty ticks after which the stream counts as stopped (the app sends audio only while keyed).
+const IDLE_FRAMES: u32 = 30;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct JitterStats {
@@ -24,6 +26,8 @@ pub struct JitterBuffer {
     target: usize,
     primed: bool,
     stable: u32,
+    idle: u32,
+    target_before_gap: usize,
     stats: JitterStats,
 }
 
@@ -36,6 +40,8 @@ impl Default for JitterBuffer {
             target: 4,
             primed: false,
             stable: 0,
+            idle: 0,
+            target_before_gap: 4,
             stats: JitterStats::default(),
         }
     }
@@ -77,6 +83,12 @@ impl JitterBuffer {
         if !self.primed {
             if self.buffered < self.target {
                 self.stats.rebuffering += 1;
+                if self.buffered == 0 {
+                    self.idle += 1;
+                    if self.idle >= IDLE_FRAMES {
+                        self.end_of_stream();
+                    }
+                }
                 return None;
             }
             self.primed = true;
@@ -87,6 +99,7 @@ impl JitterBuffer {
         if let Some((sequence, frame)) = slot {
             debug_assert_eq!(sequence, next);
             self.buffered -= 1;
+            self.idle = 0;
             self.stable += 1;
             if self.stable >= STABLE_FRAMES {
                 self.target = self.target.saturating_sub(1).max(MIN_TARGET);
@@ -95,11 +108,24 @@ impl JitterBuffer {
             Some(frame)
         } else {
             self.stats.missing += 1;
+            if self.idle == 0 {
+                self.target_before_gap = self.target;
+            }
+            self.idle += 1;
             self.target = (self.target + 1).min(MAX_TARGET);
             self.stable = 0;
             self.primed = false;
             None
         }
+    }
+
+    /// The stream stopped rather than stalled: the next push starts a new one at its own sequence,
+    /// and the gap that ended it no longer counts as jitter.
+    fn end_of_stream(&mut self) {
+        self.next = None;
+        self.target = self.target_before_gap;
+        self.idle = 0;
+        self.stable = 0;
     }
 
     pub fn target_frames(&self) -> usize {
@@ -115,7 +141,26 @@ impl JitterBuffer {
 
 #[cfg(test)]
 mod tests {
-    use super::{JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
+    use super::{IDLE_FRAMES, JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
+
+    #[test]
+    fn a_stopped_stream_restarts_without_growing_the_target() {
+        let mut jitter = JitterBuffer::default();
+        let frame = [5_u8; PCM_BYTES];
+        let mut seq = 0;
+        for _ in 0..3 {
+            for _ in 0..10 {
+                assert!(jitter.push(seq, &frame));
+                seq += 1;
+            }
+            while jitter.next_frame().is_some() {}
+            for _ in 0..IDLE_FRAMES {
+                assert_eq!(jitter.next_frame(), None);
+            }
+            assert_eq!(jitter.target_frames(), 4);
+        }
+        assert_eq!(jitter.stats().late, 0);
+    }
 
     #[test]
     fn buffers_reorders_and_inserts_silence_for_a_gap() {
