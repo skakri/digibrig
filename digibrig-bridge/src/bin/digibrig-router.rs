@@ -128,7 +128,12 @@ async fn main() -> Result<()> {
             }
         };
         let Some(incoming) = incoming else { break };
-        match incoming.await {
+        // A slow handshake must not hold up a service stop past procd's term_timeout.
+        let connecting = tokio::select! {
+            connecting = incoming => connecting,
+            _ = stop.changed() => break,
+        };
+        match connecting {
             Ok(connection) => {
                 if let Err(error) = session(connection, &token, &options, &mut pending, stop.clone()).await {
                     eprintln!("session ended: {error:#}");
@@ -264,7 +269,10 @@ async fn session(
     pending: &mut PendingTeardown,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (mut control_out, control_in) = transport::authenticate_server(&connection, token).await?;
+    let (mut control_out, control_in) = tokio::select! {
+        authenticated = transport::authenticate_server(&connection, token) => authenticated?,
+        _ = stop.changed() => bail!("service stopping"),
+    };
     let mut baud = pending.baud;
     let mut serial = open_serial(options, baud)?;
     if pending.ptt.is_armed() {
