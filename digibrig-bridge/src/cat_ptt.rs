@@ -57,6 +57,16 @@ impl CatPtt {
         self.off.is_some()
     }
 
+    /// The armed teardown commands not yet written, to keep across a router restart.
+    pub fn pending_commands(&self) -> Option<&[Vec<u8>]> {
+        self.off.as_ref().map(|off| &off[self.off_step..])
+    }
+
+    /// Re-arm a teardown left by an earlier process; it is sent like any armed one.
+    pub fn restore(commands: Vec<Vec<u8>>) -> Self {
+        Self { off: Some(commands), ..Self::default() }
+    }
+
     pub fn teardown_requires_rearm(&self) -> bool {
         self.expired_teardown
     }

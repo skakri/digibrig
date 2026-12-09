@@ -47,6 +47,9 @@ struct Options {
     mixer_card: String,
     #[arg(long, default_value_t = 9600)]
     baud: u32,
+    /// Where an unsent CAT teardown is kept, so a restart still unkeys the radio.
+    #[arg(long, default_value = "/etc/digirig/pending-teardown")]
+    pending_file: PathBuf,
     /// Log serial byte counts without logging the data itself.
     #[arg(long)]
     verbose: bool,
@@ -99,7 +102,10 @@ async fn main() -> Result<()> {
             }
         }
     };
-    let mut pending = PendingTeardown::new(options.baud);
+    let mut pending = PendingTeardown::load(options.pending_file.clone(), options.baud);
+    if pending.ptt.is_armed() {
+        eprintln!("restored a CAT teardown left by the previous run; sending it when the port opens");
+    }
     // Stopping the service must end the session through its teardown, or a keyed radio stays keyed.
     let (stop_tx, mut stop) = watch::channel(false);
     tokio::spawn(async move {
@@ -117,6 +123,7 @@ async fn main() -> Result<()> {
             // The adapter may stay off USB for longer than any client waits; keep trying without one.
             _ = retry.tick(), if pending.ptt.is_armed() => {
                 pending.retry(&options).await;
+                pending.save();
                 continue;
             }
         };
@@ -129,6 +136,7 @@ async fn main() -> Result<()> {
             }
             Err(error) => eprintln!("connection failed: {error}"),
         }
+        pending.save();
         if *stop.borrow() { break; }
     }
     for _ in 0..6 {
@@ -136,8 +144,9 @@ async fn main() -> Result<()> {
         pending.retry(&options).await;
         time::sleep(Duration::from_millis(500)).await;
     }
+    pending.save();
     if pending.ptt.is_armed() {
-        eprintln!("exiting with a CAT teardown that could not be sent");
+        eprintln!("exiting with a CAT teardown that could not be sent; the next start retries it");
     }
     Ok(())
 }
@@ -151,18 +160,66 @@ fn open_serial(options: &Options, baud: u32) -> Result<SerialStream> {
     Ok(serial)
 }
 
+fn decode_hex(line: &str) -> Option<Vec<u8>> {
+    let line = line.trim();
+    if !line.len().is_multiple_of(2) { return None; }
+    (0..line.len()).step_by(2).map(|i| u8::from_str_radix(line.get(i..i + 2)?, 16).ok()).collect()
+}
+
 /// A CAT teardown that could not be written (the serial adapter vanished) outlives its session.
 /// Retries reopen the port at the speed the client chose, not --baud.
+/// It is also kept in a file, so a crash or service restart still sends it.
 struct PendingTeardown {
     ptt: CatPtt,
     baud: u32,
     write_failures: u32,
     quiet_until: Instant,
+    file: PathBuf,
 }
 
 impl PendingTeardown {
-    fn new(baud: u32) -> Self {
-        Self { ptt: CatPtt::default(), baud, write_failures: 0, quiet_until: Instant::now() }
+    /// File format: the baud rate, then one hex-encoded command per line.
+    fn load(file: PathBuf, default_baud: u32) -> Self {
+        let mut pending = Self {
+            ptt: CatPtt::default(),
+            baud: default_baud,
+            write_failures: 0,
+            quiet_until: Instant::now(),
+            file,
+        };
+        let Ok(text) = fs::read_to_string(&pending.file) else { return pending };
+        let mut lines = text.lines();
+        let baud = lines.next().and_then(|line| line.trim().parse().ok());
+        let commands: Option<Vec<Vec<u8>>> = lines.filter(|line| !line.is_empty()).map(decode_hex).collect();
+        match (baud, commands) {
+            (Some(baud), Some(commands)) if !commands.is_empty() => {
+                pending.baud = baud;
+                pending.ptt = CatPtt::restore(commands);
+            }
+            _ => eprintln!("ignoring unreadable {}", pending.file.display()),
+        }
+        pending
+    }
+
+    fn save(&self) {
+        let result = match self.ptt.pending_commands() {
+            Some(commands) => {
+                let mut text = format!("{}\n", self.baud);
+                for command in commands {
+                    text.extend(command.iter().map(|byte| format!("{byte:02x}")));
+                    text.push('\n');
+                }
+                let tmp = self.file.with_extension("tmp");
+                fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, &self.file))
+            }
+            None => match fs::remove_file(&self.file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        if let Err(error) = result {
+            eprintln!("could not update {}: {error}", self.file.display());
+        }
     }
 
     /// Every open pulses RTS (hardware PTT). Once the port has opened but the write failed five
@@ -469,5 +526,27 @@ async fn play_audio(
                 max_gap = Duration::ZERO;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pending_file_tests {
+    use super::{CatPtt, PendingTeardown};
+
+    #[test]
+    fn a_pending_teardown_survives_a_restart() {
+        let file = std::env::temp_dir().join(format!("digibrig-pending-{}", std::process::id()));
+        let mut pending = PendingTeardown::load(file.clone(), 9600);
+        assert!(!pending.ptt.is_armed());
+        pending.ptt = CatPtt::restore(vec![vec![0xfe, 0xfe, 0xa4, 0xe0, 0x1c, 0x00, 0x00, 0xfd]]);
+        pending.baud = 19200;
+        pending.save();
+        let restored = PendingTeardown::load(file.clone(), 9600);
+        assert_eq!(restored.baud, 19200);
+        assert_eq!(restored.ptt.pending_commands().unwrap(), [vec![0xfe, 0xfe, 0xa4, 0xe0, 0x1c, 0x00, 0x00, 0xfd]]);
+        let mut cleared = restored;
+        cleared.ptt = CatPtt::default();
+        cleared.save();
+        assert!(!file.exists());
     }
 }
