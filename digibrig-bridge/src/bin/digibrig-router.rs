@@ -182,11 +182,15 @@ impl PendingTeardown {
             }
             Err(error) => {
                 eprintln!("CAT teardown retry failed: {error:#}");
-                self.write_failures += 1;
-                if self.backing_off() {
-                    self.quiet_until = Instant::now() + Duration::from_secs(30);
-                }
+                self.write_failed();
             }
+        }
+    }
+
+    fn write_failed(&mut self) {
+        self.write_failures += 1;
+        if self.backing_off() {
+            self.quiet_until = Instant::now() + Duration::from_secs(30);
         }
     }
 
@@ -207,7 +211,11 @@ async fn session(
     let mut baud = pending.baud;
     let mut serial = open_serial(options, baud)?;
     if pending.ptt.is_armed() {
-        pending.ptt.release(&mut serial).await.context("send CAT teardown left from the previous session")?;
+        // A client reconnect reopens the port too, so a failure here counts toward the backoff.
+        if let Err(error) = pending.ptt.release(&mut serial).await {
+            pending.write_failed();
+            return Err(error).context("send CAT teardown left from the previous session");
+        }
         pending.sent();
         eprintln!("sent CAT teardown left from the previous session");
     }
@@ -361,7 +369,6 @@ async fn session(
     if cat_ptt.is_armed() {
         eprintln!("CAT teardown pending; retrying until the serial port comes back");
         pending.ptt = cat_ptt;
-        pending.sent();
     }
     pending.baud = baud;
     result
