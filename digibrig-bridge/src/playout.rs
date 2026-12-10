@@ -15,12 +15,18 @@ pub enum Playout {
 
 impl Playout {
     pub fn new(corrected: bool) -> Self {
+        Self::with_capacity(corrected, 0)
+    }
+
+    /// See [`JitterBuffer::with_capacity`]; 0 keeps the default.
+    pub fn with_capacity(corrected: bool, frames: usize) -> Self {
+        let jitter = JitterBuffer::with_capacity(frames);
         #[cfg(feature = "clock-recovery-experiment")]
         if corrected {
-            return Self::Corrected(Box::default());
+            return Self::Corrected(Box::new(CorrectedPlayout { jitter, ..CorrectedPlayout::default() }));
         }
         assert!(!corrected, "clock recovery feature is not enabled");
-        Self::Plain(JitterBuffer::default())
+        Self::Plain(jitter)
     }
 
     pub fn push(&mut self, sequence: u32, pcm: &[u8]) -> bool {

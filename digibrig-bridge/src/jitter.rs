@@ -47,6 +47,13 @@ impl Default for JitterBuffer {
 }
 
 impl JitterBuffer {
+    /// A buffer that can hold `frames` packets ahead of playback. The default (16) suits live
+    /// TX audio; a receiver that may be frozen for a second (a backgrounded Android app) needs
+    /// room to catch up without resyncing and dropping the backlog.
+    pub fn with_capacity(frames: usize) -> Self {
+        Self { slots: vec![None; frames.max(CAPACITY)], ..Self::default() }
+    }
+
     pub fn push(&mut self, sequence: u32, pcm: &[u8]) -> bool {
         let Ok(frame) = <[u8; PCM_BYTES]>::try_from(pcm) else {
             return false;
@@ -57,7 +64,7 @@ impl JitterBuffer {
             self.stats.late += 1;
             return false;
         }
-        if sequence.wrapping_sub(next) as usize >= CAPACITY {
+        if sequence.wrapping_sub(next) as usize >= self.slots.len() {
             self.slots.fill(None);
             self.buffered = 0;
             self.next = Some(sequence);
@@ -66,7 +73,7 @@ impl JitterBuffer {
             self.target = (self.target + 1).min(MAX_TARGET);
             self.stats.resyncs += 1;
         }
-        let index = sequence as usize % CAPACITY;
+        let index = sequence as usize % self.slots.len();
         if self.slots[index].is_some() {
             self.stats.duplicates += 1;
             return false;
@@ -93,7 +100,7 @@ impl JitterBuffer {
             }
             self.primed = true;
         }
-        let index = next as usize % CAPACITY;
+        let index = next as usize % self.slots.len();
         let slot = self.slots[index].take();
         self.next = Some(next.wrapping_add(1));
         if let Some((sequence, frame)) = slot {
@@ -142,6 +149,18 @@ impl JitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::{IDLE_FRAMES, JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
+
+    #[test]
+    fn a_large_buffer_plays_out_a_frozen_receivers_backlog() {
+        let mut jitter = JitterBuffer::with_capacity(300);
+        let frame = [5_u8; PCM_BYTES];
+        for seq in 0..150 {
+            assert!(jitter.push(seq, &frame)); // 1.5 s that queued up while the app was frozen
+        }
+        let played = std::iter::from_fn(|| jitter.next_frame()).count();
+        assert_eq!(played, 150);
+        assert_eq!(jitter.stats().resyncs, 0);
+    }
 
     #[test]
     fn a_burst_that_resyncs_does_not_raise_the_next_streams_target() {
