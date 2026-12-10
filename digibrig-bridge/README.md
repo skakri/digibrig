@@ -3,7 +3,7 @@
 This is an early Rust prototype, not yet ready for on-air use. The router sends
 and receives 48 kHz mono signed 16-bit audio in 10 ms QUIC datagrams. Each frame
 uses lossless LZ4 compression when it reduces its size and otherwise carries raw
-PCM. Protocol version 2 requires matching updated clients and router. A reliable
+PCM. Protocol version 3 requires matching updated clients and router. A reliable
 QUIC stream carries serial bytes and optional modem-line commands. Authentication
 uses a pinned server certificate and a separate shared token.
 
@@ -250,13 +250,6 @@ The integrated jitter path has synthetic reordering, loss and queue-drain tests;
 long-running and real-radio tests remain necessary. `correction_ppm` in `--stats`
 reports the applied correction. `queued_ms` counts complete jitter-buffered
 frames and excludes the partially consumed frame and other device buffers.
-
-To build experimental binaries without replacing the usual build outputs:
-
-```sh
-CARGO_TARGET_DIR=/tmp/digibrig-clock-build ./scripts/build-router.sh --features clock-recovery-experiment
-CARGO_TARGET_DIR=/tmp/digibrig-clock-build cargo build --locked --release --features cpal,clock-recovery-experiment --bin digibrig-client
-```
 
 ## Windows virtual devices
 
