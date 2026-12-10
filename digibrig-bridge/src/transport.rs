@@ -64,17 +64,34 @@ pub async fn authenticate_server(
     connection: &Connection,
     expected_token: &str,
 ) -> Result<(SendStream, RecvStream)> {
+    let handshake = authenticate_server_with_capabilities(connection, expected_token).await?;
+    Ok((handshake.send, handshake.receive))
+}
+
+pub struct ServerHandshake {
+    pub send: SendStream,
+    pub receive: RecvStream,
+    /// The client asked to send TX audio ahead of real time.
+    pub tx_lead: bool,
+}
+
+pub async fn authenticate_server_with_capabilities(
+    connection: &Connection,
+    expected_token: &str,
+) -> Result<ServerHandshake> {
     if expected_token.len() < 32 {
         bail!("authentication token must contain at least 32 bytes");
     }
     let (send, mut recv) = time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi()).await??;
     let message = time::timeout(HANDSHAKE_TIMEOUT, read_control(&mut recv)).await??;
     match message {
-        Control::Authenticate { token }
-            if bool::from(token.as_bytes().ct_eq(expected_token.as_bytes())) => {}
+        Control::Authenticate { token, tx_lead }
+            if bool::from(token.as_bytes().ct_eq(expected_token.as_bytes())) =>
+        {
+            Ok(ServerHandshake { send, receive: recv, tx_lead })
+        }
         _ => bail!("authentication failed"),
     }
-    Ok((send, recv))
 }
 
 /// The capability is absent on older routers, which must remain receive-only for CAT PTT.
@@ -83,11 +100,22 @@ pub struct ClientHandshake {
     pub receive: RecvStream,
     pub cat_ptt_watchdog: bool,
     pub teardown_watchdog: bool,
+    /// How far ahead TX audio may be sent; 0 unless requested and accepted.
+    pub tx_lead_ms: u32,
 }
 
 pub async fn authenticate_client_with_capabilities(
     connection: &Connection,
     token: &str,
+) -> Result<ClientHandshake> {
+    authenticate_client_with_options(connection, token, false).await
+}
+
+/// `tx_lead` asks the router to accept TX audio ahead of real time; see [`crate::TX_LEAD_MS`].
+pub async fn authenticate_client_with_options(
+    connection: &Connection,
+    token: &str,
+    tx_lead: bool,
 ) -> Result<ClientHandshake> {
     if token.len() < 32 {
         bail!("authentication token must contain at least 32 bytes");
@@ -97,6 +125,7 @@ pub async fn authenticate_client_with_capabilities(
         &mut send,
         &Control::Authenticate {
             token: token.to_owned(),
+            tx_lead,
         },
     )
     .await?;
@@ -105,11 +134,14 @@ pub async fn authenticate_client_with_capabilities(
             version,
             cat_ptt_watchdog,
             teardown_watchdog,
+            tx_lead_ms,
         } if version == PROTOCOL_VERSION => Ok(ClientHandshake {
             send,
             receive,
             cat_ptt_watchdog,
             teardown_watchdog,
+            // A router that offers a lead nobody asked for is ignored.
+            tx_lead_ms: if tx_lead { tx_lead_ms } else { 0 },
         }),
         _ => bail!("server rejected authentication or protocol version"),
     }

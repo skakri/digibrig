@@ -25,6 +25,12 @@ pub const AUDIO_HEADER_BYTES: usize = 6;
 pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
 /// Long enough to ride out Android starving a backgrounded app for about a second.
 pub const PTT_LEASE: Duration = Duration::from_millis(2_000);
+/// How far ahead of real time a client may send TX audio when the router accepts it. The
+/// router then holds that much audio, so a client or network stall shorter than this leaves
+/// no gap on the air.
+pub const TX_LEAD_MS: u32 = 2_000;
+/// Playback slots for a leading client: the lead plus room for network delay on top of it.
+pub const TX_LEAD_CAPACITY: usize = (TX_LEAD_MS as usize / 10) + 64;
 
 /// A keyed line must be refreshed; loss of control traffic expires the lease. After an expiry a
 /// late heartbeat must not re-key: the client has to release the lines before keying again.
@@ -62,6 +68,9 @@ impl PttLease {
 pub enum Control {
     Authenticate {
         token: String,
+        /// The client would like to send TX audio ahead of real time; older routers ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tx_lead: bool,
     },
     Ready {
         version: u8,
@@ -69,6 +78,9 @@ pub enum Control {
         cat_ptt_watchdog: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         teardown_watchdog: bool,
+        /// How far ahead the client may send TX audio; 0 means real time only.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        tx_lead_ms: u32,
     },
     Serial {
         #[serde(with = "serde_bytes")]
@@ -94,6 +106,10 @@ pub enum Control {
     Error {
         message: String,
     },
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 mod byte_string_list {
@@ -227,6 +243,20 @@ mod tests {
     use tokio::io::{self, AsyncWriteExt};
 
     #[test]
+    fn an_older_router_still_accepts_a_client_asking_for_tx_lead() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldControl {
+            Authenticate { token: String },
+        }
+        let mut bytes = Vec::new();
+        let message = Control::Authenticate { token: "t".repeat(32), tx_lead: true };
+        ciborium::ser::into_writer(&message, &mut bytes).unwrap();
+        let decoded: OldControl = ciborium::de::from_reader(bytes.as_slice()).unwrap();
+        assert_eq!(decoded, OldControl::Authenticate { token: "t".repeat(32) });
+    }
+
+    #[test]
     fn capability_fields_default_to_false() {
         #[derive(serde::Serialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
@@ -247,7 +277,8 @@ mod tests {
             Control::Ready {
                 version: super::PROTOCOL_VERSION,
                 cat_ptt_watchdog: false,
-                teardown_watchdog: false
+                teardown_watchdog: false,
+                tx_lead_ms: 0,
             }
         );
     }

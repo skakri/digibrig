@@ -9,8 +9,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use digirig_bridge::{
-    Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, cat_ptt::CatPtt, decode_audio,
-    discovery::Advertisement, encode_audio, playout::Playout, transport, write_control,
+    Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, TX_LEAD_CAPACITY, TX_LEAD_MS,
+    cat_ptt::CatPtt, decode_audio, discovery::Advertisement, encode_audio, playout::Playout,
+    transport, write_control,
 };
 use quinn::{Connection, rustls::pki_types::CertificateDer};
 use tokio::{
@@ -269,10 +270,12 @@ async fn session(
     pending: &mut PendingTeardown,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (mut control_out, control_in) = tokio::select! {
-        authenticated = transport::authenticate_server(&connection, token) => authenticated?,
+    let handshake = tokio::select! {
+        authenticated = transport::authenticate_server_with_capabilities(&connection, token) => authenticated?,
         _ = stop.changed() => bail!("service stopping"),
     };
+    let tx_lead = handshake.tx_lead;
+    let (mut control_out, control_in) = (handshake.send, handshake.receive);
     let mut baud = pending.baud;
     let mut serial = open_serial(options, baud)?;
     if pending.ptt.is_armed() {
@@ -292,10 +295,13 @@ async fn session(
         options.audio.clone(),
         options.stats,
         options.playback_buffer_ms,
+        tx_lead,
         {
+            // A leading client keeps seconds of audio queued, which the queue-depth clock
+            // controller would read as drift; a 12.6 s FT8 burst drifts well under 1 ms anyway.
             #[cfg(feature = "clock-recovery-experiment")]
             {
-                options.experimental_clock_recovery
+                options.experimental_clock_recovery && !tx_lead
             }
             #[cfg(not(feature = "clock-recovery-experiment"))]
             {
@@ -321,6 +327,7 @@ async fn session(
             version: PROTOCOL_VERSION,
             cat_ptt_watchdog: true,
             teardown_watchdog: true,
+            tx_lead_ms: if tx_lead { TX_LEAD_MS } else { 0 },
         },
     )
     .await
@@ -464,6 +471,7 @@ async fn play_audio(
     device: String,
     report_stats: bool,
     buffer_ms: u32,
+    tx_lead: bool,
     correct_clock: bool,
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
@@ -478,7 +486,8 @@ async fn play_audio(
         .spawn()?;
     let mut input = process.stdin.take().context("playback stdin missing")?;
     let _ = ready.send(());
-    let mut playout = Playout::new(correct_clock);
+    let capacity = if tx_lead { TX_LEAD_CAPACITY } else { 0 };
+    let mut playout = Playout::with_capacity(correct_clock, capacity);
     let mut playback_clock = time::interval(Duration::from_millis(10));
     // Skip, not Burst: catching up a stall would queue the missed blocks in aplay's pipe, and
     // that extra latency would stay for the rest of the session.

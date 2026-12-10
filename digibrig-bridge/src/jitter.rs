@@ -151,6 +151,29 @@ mod tests {
     use super::{IDLE_FRAMES, JitterBuffer, MAX_TARGET, PCM_BYTES, STABLE_FRAMES};
 
     #[test]
+    fn a_leading_sender_rides_out_a_second_long_freeze_without_a_gap() {
+        let lead = crate::TX_LEAD_MS / 10;
+        let mut jitter = JitterBuffer::with_capacity(crate::TX_LEAD_CAPACITY);
+        let total = 1_264_u32; // one FT8 transmission
+        let (mut sent, mut played) = (0, Vec::new());
+        for tick in 0..total + 100 {
+            let frozen = (400..550).contains(&tick); // the sender stalls for 1.5 s
+            while !frozen && sent < total && sent < tick + lead {
+                assert!(jitter.push(sent, &(sent as u16).to_le_bytes().repeat(PCM_BYTES / 2)));
+                sent += 1;
+            }
+            if let Some(frame) = jitter.next_frame() {
+                played.push(u16::from_le_bytes([frame[0], frame[1]]) as u32);
+                if played.len() == total as usize {
+                    // Checked here: the empty slot after the last frame counts as missing too.
+                    assert_eq!((jitter.stats().missing, jitter.stats().resyncs), (0, 0));
+                }
+            }
+        }
+        assert_eq!(played, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn a_large_buffer_plays_out_a_frozen_receivers_backlog() {
         let mut jitter = JitterBuffer::with_capacity(300);
         let frame = [5_u8; PCM_BYTES];
