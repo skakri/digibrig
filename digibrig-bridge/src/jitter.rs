@@ -126,6 +126,12 @@ impl JitterBuffer {
     /// The stream stopped rather than stalled: the next push starts a new one at its own sequence.
     /// Each FT8/FT4 transmission is shorter than STABLE_FRAMES, so a target raised by one
     /// transmission's losses or resyncs would never come back down; start every stream afresh.
+    /// Drop queued audio: a cancelled transmission must not play into the next one.
+    pub fn reset(&mut self) {
+        self.end_of_stream();
+        self.primed = false;
+    }
+
     fn end_of_stream(&mut self) {
         self.slots.fill(None);
         self.buffered = 0;
@@ -171,6 +177,22 @@ mod tests {
             }
         }
         assert_eq!(played, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reset_drops_a_cancelled_transmissions_queue() {
+        let mut jitter = JitterBuffer::with_capacity(crate::TX_LEAD_CAPACITY);
+        for seq in 0..150 {
+            assert!(jitter.push(seq, &[1_u8; PCM_BYTES])); // still queued when TX was cancelled
+        }
+        assert!(jitter.next_frame().is_some());
+        jitter.reset();
+        assert_eq!(jitter.buffered_frames(), 0);
+        for seq in 150..160 {
+            assert!(jitter.push(seq, &[2_u8; PCM_BYTES]));
+        }
+        let played: Vec<u8> = std::iter::from_fn(|| jitter.next_frame()).map(|f| f[0]).collect();
+        assert_eq!(played, [2; 10]);
     }
 
     #[test]

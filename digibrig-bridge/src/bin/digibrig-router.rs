@@ -3,6 +3,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,7 +20,7 @@ use tokio::{
     sync::watch,
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::oneshot,
+    sync::{Notify, oneshot},
     time,
 };
 use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
@@ -290,24 +291,28 @@ async fn session(
     disable_auto_gain(&options.mixer_card).await?;
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
     let (playback_ready, playback_started) = oneshot::channel();
+    let flush_playback = Arc::new(Notify::new());
     let mut audio_playback = tokio::spawn(play_audio(
         connection.clone(),
+        flush_playback.clone(),
         options.audio.clone(),
         options.stats,
         options.playback_buffer_ms,
-        tx_lead,
-        {
-            // A leading client keeps seconds of audio queued, which the queue-depth clock
-            // controller would read as drift; a 12.6 s FT8 burst drifts well under 1 ms anyway.
-            #[cfg(feature = "clock-recovery-experiment")]
+        Playout::with_capacity(
             {
-                options.experimental_clock_recovery && !tx_lead
-            }
-            #[cfg(not(feature = "clock-recovery-experiment"))]
-            {
-                false
-            }
-        },
+                // A leading client keeps seconds of audio queued, which the queue-depth clock
+                // controller would read as drift; a 12.6 s FT8 burst drifts well under 1 ms.
+                #[cfg(feature = "clock-recovery-experiment")]
+                {
+                    options.experimental_clock_recovery && !tx_lead
+                }
+                #[cfg(not(feature = "clock-recovery-experiment"))]
+                {
+                    false
+                }
+            },
+            if tx_lead { TX_LEAD_CAPACITY } else { 0 },
+        ),
         playback_ready,
     ));
     // Do not release the client until the mixer, serial port, and playback task
@@ -366,11 +371,13 @@ async fn session(
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
                     Control::TeardownArm => {
+                        flush_playback.notify_one();
                         cat_ptt.arm_registered(Instant::now())?;
                         reply(&mut control_out, &Control::TeardownState { armed: true }).await?;
                     }
                     Control::TeardownKeepalive => cat_ptt.refresh(Instant::now()),
                     Control::TeardownRun => {
+                        flush_playback.notify_one();
                         cat_ptt.run_registered(&mut serial, Instant::now()).await?;
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
@@ -466,13 +473,14 @@ async fn capture_audio(connection: Connection, device: String) -> Result<()> {
     }
 }
 
+/// `flush` drops queued TX audio; it is signalled when the client keys or releases PTT.
 async fn play_audio(
     connection: Connection,
+    flush: Arc<Notify>,
     device: String,
     report_stats: bool,
     buffer_ms: u32,
-    tx_lead: bool,
-    correct_clock: bool,
+    mut playout: Playout,
     ready: oneshot::Sender<()>,
 ) -> Result<()> {
     let buffer_us = (buffer_ms * 1_000).to_string();
@@ -486,8 +494,6 @@ async fn play_audio(
         .spawn()?;
     let mut input = process.stdin.take().context("playback stdin missing")?;
     let _ = ready.send(());
-    let capacity = if tx_lead { TX_LEAD_CAPACITY } else { 0 };
-    let mut playout = Playout::with_capacity(correct_clock, capacity);
     let mut playback_clock = time::interval(Duration::from_millis(10));
     // Skip, not Burst: catching up a stall would queue the missed blocks in aplay's pipe, and
     // that extra latency would stay for the rest of the session.
@@ -508,6 +514,7 @@ async fn play_audio(
                     playout.push(sequence, &pcm);
                 }
             }
+            _ = flush.notified() => playout.reset(),
             _ = playback_clock.tick() => {
                 playout.render(&mut mono);
                 for (sample, out) in mono.iter().zip(stereo.as_chunks_mut::<4>().0) {

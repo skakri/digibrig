@@ -54,6 +54,18 @@ impl Playout {
         }
     }
 
+    pub fn reset(&mut self) {
+        match self {
+            Self::Plain(jitter) => jitter.reset(),
+            #[cfg(feature = "clock-recovery-experiment")]
+            Self::Corrected(playout) => {
+                playout.jitter.reset();
+                playout.position = FRAME_SAMPLES;
+                playout.clock = ClockRecovery::default();
+            }
+        }
+    }
+
     pub fn stats(&self) -> JitterStats {
         self.jitter().stats()
     }
