@@ -466,10 +466,49 @@ async fn capture_audio(connection: Connection, device: String) -> Result<()> {
     let mut output = process.stdout.take().context("capture stdout missing")?;
     let mut frame = [0_u8; PCM_BYTES];
     let mut sequence = 0_u32;
+    let mut loss = CaptureLoss::default();
     loop {
         output.read_exact(&mut frame).await?;
+        if let Some(lost_ms) = loss.frame(Instant::now()) {
+            eprintln!("audio capture lost about {lost_ms} ms (ALSA overrun) before frame {sequence}; \
+                       the audio after it reaches the client that much early");
+        }
         connection.send_datagram(encode_audio(sequence, &frame).unwrap().into())?;
         sequence = sequence.wrapping_add(1);
+    }
+}
+
+/// Detects capture audio lost before frames are numbered, which the client cannot see.
+///
+/// A stall longer than arecord's buffer overruns ALSA and drops samples, so frames read fall
+/// behind the clock for good. Reads also bunch up after scheduling delays, but catch up within
+/// a second, so each second's least lag is compared with the previous second's: a step of
+/// `STEP_MS` is lost audio, while the sound card's slow clock drift never accumulates.
+#[derive(Default)]
+struct CaptureLoss {
+    first: Option<Instant>,
+    frames: u64,
+    floor: Option<i64>,
+    previous_floor: Option<i64>,
+}
+
+impl CaptureLoss {
+    const FRAME_MS: i64 = 10;
+    const WINDOW_FRAMES: u64 = 100;
+    const STEP_MS: i64 = 20;
+
+    fn frame(&mut self, now: Instant) -> Option<i64> {
+        let first = *self.first.get_or_insert(now);
+        let lag = (now - first).as_millis() as i64 - self.frames as i64 * Self::FRAME_MS;
+        self.frames += 1;
+        self.floor = Some(self.floor.map_or(lag, |floor| floor.min(lag)));
+        if !self.frames.is_multiple_of(Self::WINDOW_FRAMES) {
+            return None;
+        }
+        let floor = self.floor.take()?;
+        let step = self.previous_floor.map(|previous| floor - previous);
+        self.previous_floor = Some(floor);
+        step.filter(|&lost| lost >= Self::STEP_MS)
     }
 }
 
@@ -554,5 +593,35 @@ mod pending_file_tests {
         cleared.ptt = CatPtt::default();
         cleared.save();
         assert!(!file.exists());
+    }
+}
+
+#[cfg(test)]
+mod capture_loss_tests {
+    use std::time::{Duration, Instant};
+
+    use super::CaptureLoss;
+
+    /// Feed `count` frames 10 ms apart from `at` ms, each read `late(i)` ms late.
+    fn feed(loss: &mut CaptureLoss, start: Instant, at: u64, count: u64, late: impl Fn(u64) -> u64) -> Vec<i64> {
+        (0..count)
+            .filter_map(|i| loss.frame(start + Duration::from_millis(at + i * 10 + late(i))))
+            .collect()
+    }
+
+    #[test]
+    fn bunched_reads_and_drift_are_not_loss_but_an_overrun_is() {
+        let start = Instant::now();
+        let mut loss = CaptureLoss::default();
+        // Reads held back up to 80 ms that then catch up, plus slow clock drift: nothing lost.
+        let quiet = feed(&mut loss, start, 0, 500, |i| {
+            let held = if i % 100 < 8 { 80 - i % 100 * 10 } else { 0 };
+            held + i / 1_000
+        });
+        assert!(quiet.is_empty(), "reported {quiet:?}");
+        // 60 ms of audio never arrives: every later frame comes 60 ms after its count.
+        let lost = feed(&mut loss, start, 5_000 + 60, 300, |_| 0);
+        assert_eq!(lost.len(), 1, "reported {lost:?}");
+        assert!((55..=65).contains(&lost[0]), "reported {lost:?}");
     }
 }
