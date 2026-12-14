@@ -362,3 +362,19 @@ one-byte attenuation limits in half-dB steps. Compensation reduces stationary
 excess at calibrated frequencies in the displayed spectrum. It can also
 reduce weak signals sharing those bins. It does not repair interference in
 the analog path or change the Digirig audio used for decoding.
+
+### Reliable transmit audio (TX01)
+
+Clients request both `tx_lead` and `reliable_tx` during authentication.
+When the router confirms both, it grants one client unidirectional QUIC
+stream at a time. RX stays on datagrams. Older peers continue using TX
+datagrams. A failed stream never switches transport mid-transmission.
+
+Each stream begins with `TX01` and a big-endian u64 playback generation
+(1 for the first arm, advanced once per arm and release). Each audio packet
+has a big-endian u16 length followed by the existing encoded 10 ms frame,
+numbered from zero. The router waits for 24 frames at startup (about 120 ms
+at the initial 2x send rate). Release discards queued and partial frames.
+The periodic `rendered` counter counts frames handed to audio playout.
+It does not measure RF output. Compare cumulative counter deltas after
+release, since a stream may finish while the output queue still drains.

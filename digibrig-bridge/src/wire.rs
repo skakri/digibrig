@@ -32,3 +32,7 @@ pub fn client_endpoint_with_spectrum(
     endpoint.set_default_client_config(config);
     Ok(endpoint)
 }
+
+/// Client uni stream per armed window: magic, u64 epoch, then u16-length
+/// prefixed encode_audio packets. All integers are big-endian.
+pub const TX_STREAM: [u8; 4] = *b"TX01";

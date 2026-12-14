@@ -47,6 +47,7 @@ async fn fixture() -> (
                 cat_ptt_watchdog: true,
                 teardown_watchdog: true,
                 tx_lead_ms: 0,
+                reliable_tx: false,
             },
         )
         .await
@@ -220,6 +221,7 @@ async fn killed_client_is_unkeyed_without_a_close_message() {
                 cat_ptt_watchdog: false,
                 teardown_watchdog: true,
                 tx_lead_ms: 0,
+                reliable_tx: false,
             },
         )
         .await

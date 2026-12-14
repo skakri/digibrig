@@ -36,6 +36,7 @@ async fn authenticated_session_carries_audio_and_control_both_ways() {
                 cat_ptt_watchdog: true,
                 teardown_watchdog: false,
                 tx_lead_ms: 0,
+                reliable_tx: false,
             },
         )
         .await

@@ -13,6 +13,7 @@ const IDLE_FRAMES: u32 = 30;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct JitterStats {
     pub received: u64,
+    pub rendered: u64,
     pub late: u64,
     pub duplicates: u64,
     pub missing: u64,
@@ -25,6 +26,7 @@ pub struct JitterBuffer {
     next: Option<u32>,
     buffered: usize,
     target: usize,
+    startup: usize,
     primed: bool,
     stable: u32,
     idle: u32,
@@ -38,6 +40,7 @@ impl Default for JitterBuffer {
             next: None,
             buffered: 0,
             target: START_TARGET,
+            startup: START_TARGET,
             primed: false,
             stable: 0,
             idle: 0,
@@ -52,6 +55,14 @@ impl JitterBuffer {
     /// room to catch up without resyncing and dropping the backlog.
     pub fn with_capacity(frames: usize) -> Self {
         Self { slots: vec![None; frames.max(CAPACITY)], ..Self::default() }
+    }
+
+    // A reliable sender builds its lead at twice playback speed. Only wait
+    // for the larger margin at startup, never after a mid-stream gap.
+    pub fn set_startup(&mut self, frames: usize) {
+        assert!(frames <= self.slots.len());
+        self.startup = frames;
+        self.target = frames;
     }
 
     pub fn push(&mut self, sequence: u32, pcm: &[u8]) -> bool {
@@ -99,6 +110,7 @@ impl JitterBuffer {
                 return None;
             }
             self.primed = true;
+            if self.target > MAX_TARGET { self.target = START_TARGET; }
         }
         let index = next as usize % self.slots.len();
         let slot = self.slots[index].take();
@@ -106,6 +118,7 @@ impl JitterBuffer {
         if let Some((sequence, frame)) = slot {
             debug_assert_eq!(sequence, next);
             self.buffered -= 1;
+            self.stats.rendered += 1;
             self.idle = 0;
             self.stable += 1;
             if self.stable >= STABLE_FRAMES {
@@ -136,7 +149,7 @@ impl JitterBuffer {
         self.slots.fill(None);
         self.buffered = 0;
         self.next = None;
-        self.target = START_TARGET;
+        self.target = self.startup;
         self.idle = 0;
         self.stable = 0;
     }
@@ -309,5 +322,20 @@ mod tests {
         }
         assert_eq!(jitter.target_frames(), 4);
         assert!(jitter.target_frames() <= MAX_TARGET);
+    }
+
+    #[test]
+    fn reliable_startup_is_restored_after_release() {
+        let mut buffer = JitterBuffer::with_capacity(264);
+        buffer.set_startup(24);
+        for _ in 0..2 {
+            for i in 0..23 {
+                buffer.push(i, &[7; PCM_BYTES]);
+                assert!(buffer.next_frame().is_none());
+            }
+            buffer.push(23, &[7; PCM_BYTES]);
+            assert_eq!(buffer.next_frame(), Some([7; PCM_BYTES]));
+            buffer.reset();
+        }
     }
 }

@@ -65,6 +65,7 @@ pub struct ServerHandshake {
     pub receive: RecvStream,
     /// The client asked to send TX audio ahead of real time.
     pub tx_lead: bool,
+    pub reliable_tx: bool,
 }
 
 pub async fn authenticate_server_with_capabilities(
@@ -77,13 +78,14 @@ pub async fn authenticate_server_with_capabilities(
     let (send, mut recv) = time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi()).await??;
     let message = time::timeout(HANDSHAKE_TIMEOUT, read_control(&mut recv)).await??;
     match message {
-        Control::Authenticate { token, tx_lead }
+        Control::Authenticate { token, tx_lead, reliable_tx }
             if bool::from(token.as_bytes().ct_eq(expected_token.as_bytes())) =>
         {
             Ok(ServerHandshake {
                 send,
                 receive: recv,
                 tx_lead,
+                reliable_tx: reliable_tx && tx_lead,
             })
         }
         _ => bail!("authentication failed"),
@@ -122,6 +124,7 @@ pub async fn authenticate_client_with_options(
         &Control::Authenticate {
             token: token.to_owned(),
             tx_lead,
+            reliable_tx: false,
         },
     )
     .await?;
@@ -131,6 +134,7 @@ pub async fn authenticate_client_with_options(
             cat_ptt_watchdog,
             teardown_watchdog,
             tx_lead_ms,
+            reliable_tx: false,
         } if version == PROTOCOL_VERSION => Ok(ClientHandshake {
             send,
             receive,

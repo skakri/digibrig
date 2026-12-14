@@ -27,6 +27,7 @@ async fn handshake(client_wants_lead: bool, router_offers: u32) -> (bool, u32) {
             cat_ptt_watchdog: true,
             teardown_watchdog: true,
             tx_lead_ms: router_offers,
+            reliable_tx: false,
         };
         protocol::write_control(&mut accepted.send, &ready)
             .await

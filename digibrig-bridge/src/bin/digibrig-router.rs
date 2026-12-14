@@ -318,6 +318,11 @@ async fn session(
         _ = stop.changed() => bail!("service stopping"),
     };
     let tx_lead = handshake.tx_lead;
+    let reliable = handshake.reliable_tx;
+    if reliable {
+        connection.set_max_concurrent_uni_streams(1_u8.into());
+        eprintln!("TX audio: reliable stream");
+    }
     let (mut control_out, control_in) = (handshake.send, handshake.receive);
     let mut baud = pending.baud;
     let mut serial = open_serial(options, baud)?;
@@ -334,7 +339,7 @@ async fn session(
     let options = &resolve_audio(options)?;
     disable_auto_gain(&options.mixer_card).await?;
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
-    let playout = Playout::with_capacity(
+    let mut playout = Playout::with_capacity(
         {
             // A leading client keeps seconds of audio queued, which the queue-depth clock
             // controller would read as drift; a 12.6 s FT8 burst drifts well under 1 ms.
@@ -349,6 +354,10 @@ async fn session(
         },
         if tx_lead { TX_LEAD_CAPACITY } else { 0 },
     );
+    if reliable {
+        // 24 frames arrive in about 120 ms at twice real time.
+        if let Playout::Plain(buffer) = &mut playout { buffer.set_startup(24); }
+    }
     // Do not release the client until the mixer, serial port, and sound card are ready;
     // otherwise initial packets accumulate during device setup.
     let (sound, mut sound_errors, captured, playback) = match SoundCard::open(options, playout) {
@@ -364,6 +373,7 @@ async fn session(
             version: PROTOCOL_VERSION,
             cat_ptt_watchdog: true,
             teardown_watchdog: true,
+            reliable_tx: reliable,
             tx_lead_ms: if tx_lead { TX_LEAD_MS } else { 0 },
         },
     )
@@ -376,10 +386,12 @@ async fn session(
     let spectrum = tokio::spawn(panadapter::serve(connection.clone()));
     let mut audio_capture = tokio::spawn(send_capture(connection.clone(), captured));
     let flush_playback = playback.stats.clone();
+    let (active_tx, window) = watch::channel(None);
     let mut audio_playback = tokio::spawn(receive_playback(
         connection.clone(),
         playback,
         options.stats,
+        reliable.then_some(window),
     ));
     let mut cat_ptt = CatPtt::default();
     let result = async {
@@ -397,6 +409,8 @@ async fn session(
                     Control::Serial { bytes } => {
                         // A delayed command must not race past an expired teardown lease.
                         if cat_ptt.expire(&mut serial, Instant::now()).await? {
+                            active_tx.send_replace(None);
+                            flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                             reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                         }
                         if cat_ptt.teardown_requires_rearm() {
@@ -410,12 +424,14 @@ async fn session(
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
                     Control::TeardownArm => {
-                        flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                         cat_ptt.arm_registered(Instant::now())?;
+                        let epoch = flush_playback.flushes.fetch_add(1, Ordering::AcqRel) + 1;
+                        active_tx.send_replace(Some(epoch));
                         reply(&mut control_out, &Control::TeardownState { armed: true }).await?;
                     }
                     Control::TeardownKeepalive => cat_ptt.refresh(Instant::now()),
                     Control::TeardownRun => {
+                        active_tx.send_replace(None);
                         flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                         cat_ptt.run_registered(&mut serial, Instant::now()).await?;
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
@@ -435,6 +451,8 @@ async fn session(
                 },
                 _ = expiry.tick() => {
                     if cat_ptt.expire(&mut serial, Instant::now()).await? {
+                        active_tx.send_replace(None);
+                        flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                         eprintln!("CAT PTT lease expired; sent release command");
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
@@ -459,6 +477,8 @@ async fn session(
             }
         }
     }.await;
+    flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
+    drop(active_tx);
     for attempt in 1..=3 {
         match cat_ptt.cleanup(&mut serial, Instant::now()).await {
             Ok(()) => break,
@@ -569,7 +589,9 @@ struct Packet {
 #[derive(Default)]
 struct PlaybackStats {
     flushes: AtomicU64,
+    max_gap: AtomicU64,
     received: AtomicU64,
+    rendered: AtomicU64,
     late: AtomicU64,
     duplicates: AtomicU64,
     missing: AtomicU64,
@@ -661,6 +683,7 @@ impl SoundCard {
                 playout.render(frame);
                 let figures = playout.stats();
                 shared.received.store(figures.received, Ordering::Relaxed);
+                shared.rendered.store(figures.rendered, Ordering::Relaxed);
                 shared.late.store(figures.late, Ordering::Relaxed);
                 shared.duplicates.store(figures.duplicates, Ordering::Relaxed);
                 shared.missing.store(figures.missing, Ordering::Relaxed);
@@ -774,37 +797,109 @@ impl CaptureLoss {
     }
 }
 
+fn record_gap(stats: &PlaybackStats, last: &mut Option<Instant>) {
+    let now = Instant::now();
+    if let Some(previous) = last.replace(now) {
+        stats.max_gap.fetch_max(now.duration_since(previous).as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+// Read separately from the control loop. Never transfer an unfinished read to
+// a new window, even if the first bytes were retransmitted after release.
+async fn receive_streams(
+    connection: &Connection,
+    mut window: watch::Receiver<Option<u64>>,
+    packets: &std_mpsc::SyncSender<Packet>,
+    stats: &PlaybackStats,
+) -> Result<()> {
+    let mut previous = None;
+    loop {
+        let mut stream = connection.accept_uni().await?;
+        let mut header = [0; 12];
+        if !matches!(time::timeout(Duration::from_secs(1), stream.read_exact(&mut header)).await, Ok(Ok(()))) {
+            continue;
+        }
+        let generation = u64::from_be_bytes(header[4..].try_into().unwrap());
+        if header[..4] != digirig_bridge::wire::TX_STREAM
+            || Some(generation) != *window.borrow_and_update()
+            || previous == Some(generation) {
+            continue;
+        }
+        previous = Some(generation);
+        let mut last = None;
+        let mut frame = [0; PCM_BYTES + digirig_bridge::AUDIO_HEADER_BYTES];
+        let rendered = stats.rendered.load(Ordering::Acquire);
+        let mut first = None;
+        let mut count = 0u32;
+        let missing = stats.missing.load(Ordering::Acquire);
+        let read = async {
+            loop {
+                let mut len = [0; 2];
+                if stream.read_exact(&mut len).await.is_err() { break; }
+                let size = u16::from_be_bytes(len) as usize;
+                if size > frame.len() || stream.read_exact(&mut frame[..size]).await.is_err() { break; }
+                let Some((sequence, pcm)) = decode_audio(&frame[..size]) else { break };
+                // Once playback underruns, do not replay a delayed tail.
+                if sequence != count || stats.missing.load(Ordering::Acquire) != missing { break; }
+                // Reject a stalled partial startup even when no audio has
+                // played yet. The client allows 250 ms for the final drain.
+                let origin = first.get_or_insert_with(Instant::now);
+                if origin.elapsed() > Duration::from_millis(count as u64 * 10 + 250) { break; }
+                record_gap(stats, &mut last);
+                if packets.try_send(Packet { generation, sequence, pcm: pcm.to_vec() }).is_err() {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                count += 1;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = window.changed() => { result?; }
+            _ = read => {}
+        }
+        eprintln!("TX stream epoch={generation} received={count} rendered={} queued_ms={}",
+            stats.rendered.load(Ordering::Acquire).saturating_sub(rendered),
+            stats.queued_ms.load(Ordering::Acquire));
+    }
+}
+
 /// Pass received TX audio to the playback callback. Control advances the epoch before acknowledging PTT.
 async fn receive_playback(
     connection: Connection,
     link: PlaybackLink,
     report_stats: bool,
+    window: Option<watch::Receiver<Option<u64>>>,
 ) -> Result<()> {
     let PlaybackLink { packets, stats } = link;
-    let mut stats_clock = time::interval(Duration::from_secs(30));
-    let mut last_arrival: Option<Instant> = None;
-    let mut max_gap = Duration::ZERO;
-    loop {
-        tokio::select! {
-            packet = connection.read_datagram() => {
-                let packet = packet?;
-                if let Some((sequence, pcm)) = decode_audio(&packet) {
-                    let now = Instant::now();
-                    if let Some(previous) = last_arrival { max_gap = max_gap.max(now.duration_since(previous)); }
-                    last_arrival = Some(now);
-                    let generation = stats.flushes.load(Ordering::Acquire);
-                    if packets.try_send(Packet { generation, sequence, pcm: pcm.to_vec() }).is_err() {
-                        stats.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+    let incoming = async {
+        let mut last = None;
+        if let Some(window) = window {
+            return receive_streams(&connection, window, &packets, &stats).await;
+        }
+        loop {
+            let packet = connection.read_datagram().await?;
+            if let Some((sequence, pcm)) = decode_audio(&packet) {
+                record_gap(&stats, &mut last);
+                let generation = stats.flushes.load(Ordering::Acquire);
+                if packets.try_send(Packet { generation, sequence, pcm: pcm.to_vec() }).is_err() {
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+    };
+    tokio::pin!(incoming);
+    let mut stats_clock = time::interval(Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            result = &mut incoming => return result,
             _ = stats_clock.tick(), if report_stats => {
                 let get = |value: &AtomicU64| value.load(Ordering::Relaxed);
-                eprintln!("audio rx={} late={} duplicate={} missing={} rebuffer={} resync={} target_ms={} queued_ms={} correction_ppm={} max_gap_ms={} dropped={}",
+                eprintln!("audio rx={} late={} duplicate={} missing={} rebuffer={} resync={} target_ms={} queued_ms={} correction_ppm={} max_gap_ms={} dropped={} rendered={}",
                     get(&stats.received), get(&stats.late), get(&stats.duplicates), get(&stats.missing),
                     get(&stats.rebuffering), get(&stats.resyncs), get(&stats.target_ms), get(&stats.queued_ms),
-                    stats.correction_ppm.load(Ordering::Relaxed), max_gap.as_millis(), get(&stats.dropped));
-                max_gap = Duration::ZERO;
+                    stats.correction_ppm.load(Ordering::Relaxed), stats.max_gap.swap(0, Ordering::Relaxed), get(&stats.dropped), get(&stats.rendered));
+
             }
         }
     }
@@ -866,5 +961,74 @@ mod capture_loss_tests {
         let lost = feed(&mut loss, start, 806, 8_120, 300, |_| 0);
         assert_eq!(lost.len(), 1, "reported {lost:?}");
         assert!((55..=65).contains(&lost[0]), "reported {lost:?}");
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
+
+    async fn stream(peer: &Connection, epoch: u64) -> quinn::SendStream {
+        let mut out = peer.open_uni().await.unwrap();
+        out.write_all(b"TX01").await.unwrap();
+        out.write_all(&epoch.to_be_bytes()).await.unwrap();
+        out
+    }
+
+    async fn frame(out: &mut quinn::SendStream, seq: u32) {
+        let data = encode_audio(seq, &[7; PCM_BYTES]).unwrap();
+        out.write_all(&(data.len() as u16).to_be_bytes()).await.unwrap();
+        out.write_all(&data).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn release_cancels_partial_audio_and_rejects_stale_streams() {
+        time::timeout(Duration::from_secs(5), async {
+            let identity = rcgen::generate_simple_self_signed(vec!["digibrig".into()]).unwrap();
+            let cert = identity.cert.der().clone();
+            let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let server = transport::server_endpoint(addr, cert.clone(), key.into()).unwrap();
+            let client = transport::client_endpoint(addr, cert).unwrap();
+            let (peer, router) = tokio::join!(
+                client.connect(server.local_addr().unwrap(), "digibrig").unwrap(),
+                async { server.accept().await.unwrap().await }
+            );
+            let peer = peer.unwrap();
+            let router = router.unwrap();
+            router.set_max_concurrent_uni_streams(1_u8.into());
+            let (tx, rx) = std_mpsc::sync_channel(10);
+            let (active, window) = watch::channel(Some(1));
+            let task = tokio::spawn(async move {
+                receive_streams(&router, window, &tx, &PlaybackStats::default()).await
+            });
+            let mut first = stream(&peer, 1).await;
+            frame(&mut first, 0).await;
+            first.write_all(&[0]).await.unwrap();
+            let wait_packet = || async {
+                loop {
+                    if let Ok(p) = rx.try_recv() { return p; }
+                    time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            assert_eq!(wait_packet().await.generation, 1);
+            active.send_replace(None);
+            assert!(first.stopped().await.unwrap().is_some());
+            drop(first);
+            active.send_replace(Some(3));
+            let stale = stream(&peer, 1).await;
+            assert!(stale.stopped().await.unwrap().is_some());
+            drop(stale);
+            let mut current = stream(&peer, 3).await;
+            frame(&mut current, 0).await;
+            let good = wait_packet().await;
+            assert_eq!((good.generation, good.sequence), (3, 0));
+            assert_eq!(good.pcm, [7; PCM_BYTES]);
+            frame(&mut current, 2).await;
+            assert!(current.stopped().await.unwrap().is_some());
+            assert!(rx.try_recv().is_err());
+            task.abort();
+        }).await.unwrap();
     }
 }

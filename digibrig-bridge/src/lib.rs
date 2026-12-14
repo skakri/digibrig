@@ -74,6 +74,8 @@ pub enum Control {
         /// The client would like to send TX audio ahead of real time; older routers ignore it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tx_lead: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reliable_tx: bool,
     },
     Ready {
         version: u8,
@@ -84,6 +86,8 @@ pub enum Control {
         /// How far ahead the client may send TX audio; 0 means real time only.
         #[serde(default, skip_serializing_if = "is_zero")]
         tx_lead_ms: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reliable_tx: bool,
     },
     Serial {
         #[serde(with = "serde_bytes")]
@@ -253,7 +257,7 @@ mod tests {
             Authenticate { token: String },
         }
         let mut bytes = Vec::new();
-        let message = Control::Authenticate { token: "t".repeat(32), tx_lead: true };
+        let message = Control::Authenticate { token: "t".repeat(32), tx_lead: true, reliable_tx: true };
         ciborium::ser::into_writer(&message, &mut bytes).unwrap();
         let decoded: OldControl = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(decoded, OldControl::Authenticate { token: "t".repeat(32) });
@@ -281,7 +285,7 @@ mod tests {
                 version: super::PROTOCOL_VERSION,
                 cat_ptt_watchdog: false,
                 teardown_watchdog: false,
-                tx_lead_ms: 0,
+                tx_lead_ms: 0, reliable_tx: false,
             }
         );
     }
