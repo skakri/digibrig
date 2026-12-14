@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
     } else {
         "[::]:0"
     };
-    let endpoint = transport::client_endpoint(bind.parse()?, cert)?;
+    let endpoint = transport::client_endpoint_with_spectrum(bind.parse()?, cert, false)?;
     let mut connection = None;
     for address in addresses {
         let attempt = endpoint.connect(address, &options.server_name)?;

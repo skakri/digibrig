@@ -16,6 +16,7 @@ pub mod discovery;
 pub mod jitter;
 pub mod playout;
 pub mod transport;
+pub mod wire;
 
 pub const PROTOCOL_VERSION: u8 = 3;
 pub const CONTROL_VERSION: u8 = 3;

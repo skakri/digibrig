@@ -20,9 +20,13 @@ subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "signal", "sync", "process"] }
 tokio-serial = { version = "5.5.0", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+alsa = { version = "0.11", optional = true }
+rustfft = { version = "6.4", optional = true }
+
 [features]
+cpal = ["dep:cpal", "dep:alsa", "dep:rustfft"]
 default = ["clock-recovery-experiment"]
-cpal = ["dep:cpal"]
 jemalloc = ["dep:tikv-jemallocator"]
 codec-bench = []
 clock-recovery-experiment = []

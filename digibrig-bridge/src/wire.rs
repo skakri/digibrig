@@ -1,0 +1,34 @@
+//! QUIC client policy and spectrum wire format shared with FT8YL.
+use anyhow::Result;
+use quinn::{Endpoint, rustls};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SPECTRUM_PRIORITY: i32 = -10;
+pub const SAMPLE_RATE: u32 = 96_000;
+pub const IQ01: [u8; 4] = *b"IQ01";
+pub const IQ02: [u8; 4] = *b"IQ02";
+pub const IQ01_BINS: usize = 8192;
+pub const IQ02_BINS: usize = 16384;
+pub const ROW_REQUEST: u8 = 1;
+
+/// Decline server-pushed spectrum before connecting when no reader is installed.
+pub fn client_endpoint_with_spectrum(
+    address: SocketAddr,
+    certificate: rustls::pki_types::CertificateDer<'static>,
+    receive_spectrum: bool,
+) -> Result<Endpoint> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(certificate)?;
+    let mut config = quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
+    let mut transport = quinn::TransportConfig::default();
+    if !receive_spectrum {
+        transport.max_concurrent_uni_streams(0_u8.into());
+    }
+    transport.max_idle_timeout(Some(CONNECTION_TIMEOUT.try_into()?));
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = Endpoint::client(address)?;
+    endpoint.set_default_client_config(config);
+    Ok(endpoint)
+}

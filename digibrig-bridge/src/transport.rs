@@ -1,6 +1,6 @@
 //! Authenticated QUIC setup and control-channel handshake.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use quinn::{self, Connection, Endpoint, RecvStream, SendStream, rustls};
@@ -9,7 +9,8 @@ use tokio::{sync::mpsc, task::JoinHandle, time};
 
 use crate::{Control, PROTOCOL_VERSION, read_control, write_control};
 
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::wire::CONNECTION_TIMEOUT as HANDSHAKE_TIMEOUT;
+pub use crate::wire::client_endpoint_with_spectrum;
 
 /// Keep frame reads in their own task: cancelling a partial read loses framing.
 pub fn control_messages(
@@ -36,8 +37,8 @@ pub fn server_endpoint(
     let mut config = quinn::ServerConfig::with_single_cert(vec![certificate], key)?;
     let transport = Arc::get_mut(&mut config.transport).context("shared transport config")?;
     transport.max_concurrent_uni_streams(0_u8.into());
-    transport.max_concurrent_bidi_streams(1_u8.into());
-    transport.max_idle_timeout(Some(Duration::from_secs(5).try_into()?));
+    transport.max_concurrent_bidi_streams(2_u8.into());
+    transport.max_idle_timeout(Some(HANDSHAKE_TIMEOUT.try_into()?));
     // Sessions run one at a time; a flood of queued handshakes must not exhaust router memory.
     config.max_incoming(8);
     config.incoming_buffer_size_total(1 << 20);
@@ -48,16 +49,7 @@ pub fn client_endpoint(
     address: SocketAddr,
     certificate: rustls::pki_types::CertificateDer<'static>,
 ) -> Result<Endpoint> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(certificate)?;
-    let mut config = quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
-    let mut transport = quinn::TransportConfig::default();
-    transport.max_idle_timeout(Some(Duration::from_secs(5).try_into()?));
-    transport.keep_alive_interval(Some(Duration::from_secs(1)));
-    config.transport_config(Arc::new(transport));
-    let mut endpoint = Endpoint::client(address)?;
-    endpoint.set_default_client_config(config);
-    Ok(endpoint)
+    client_endpoint_with_spectrum(address, certificate, true)
 }
 
 pub async fn authenticate_server(
@@ -88,7 +80,11 @@ pub async fn authenticate_server_with_capabilities(
         Control::Authenticate { token, tx_lead }
             if bool::from(token.as_bytes().ct_eq(expected_token.as_bytes())) =>
         {
-            Ok(ServerHandshake { send, receive: recv, tx_lead })
+            Ok(ServerHandshake {
+                send,
+                receive: recv,
+                tx_lead,
+            })
         }
         _ => bail!("authentication failed"),
     }

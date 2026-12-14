@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+#[path = "../panadapter.rs"]
+mod panadapter;
 use std::{
     fs,
     net::SocketAddr,
@@ -29,7 +32,7 @@ use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 struct Options {
     #[arg(long, default_value = "0.0.0.0:7443")]
     listen: SocketAddr,
@@ -82,6 +85,27 @@ struct Options {
     test_audio: Option<u64>,
 }
 
+// Two USB Audio devices can trade the ALSA names Device and Device_1 on reboot.
+// Resolve the Digirig on each connection. Keep custom device selections intact.
+#[cfg(target_os = "linux")]
+fn resolve_audio(options: &Options) -> Result<Options> {
+    let mut resolved = options.clone();
+    if let Some(index) = panadapter::usb_card("0d8c:0012") {
+        let id = fs::read_to_string(format!("/proc/asound/card{index}/id"))?;
+        if options.audio == "hw:Device,0" {
+            resolved.audio = format!("hw:{},0", id.trim());
+        }
+        if options.mixer_card == "Device" {
+            resolved.mixer_card = index.to_string();
+        }
+    } else if options.audio == "hw:Device,0"
+        && fs::read_to_string("/proc/asound/Device/usbid").is_ok_and(|s| s.trim() == "0d8c:8810")
+    {
+        bail!("default sound card is the I/Q input; Digirig missing");
+    }
+    Ok(resolved)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
@@ -92,6 +116,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(seconds) = options.test_audio {
+        #[cfg(target_os = "linux")]
+        let options = resolve_audio(&options)?;
         return test_audio(&options, seconds);
     }
     let certs = rustls_pemfile::certs(&mut fs::read(&options.certificate)?.as_slice())
@@ -304,6 +330,8 @@ async fn session(
         pending.sent();
         eprintln!("sent CAT teardown left from the previous session");
     }
+    #[cfg(target_os = "linux")]
+    let options = &resolve_audio(options)?;
     disable_auto_gain(&options.mixer_card).await?;
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
     let flush_playback = Arc::new(Notify::new());
@@ -345,6 +373,8 @@ async fn session(
         control_reader.abort();
         return Err(error.into());
     }
+    #[cfg(target_os = "linux")]
+    let spectrum = tokio::spawn(panadapter::serve(connection.clone()));
     let mut audio_capture = tokio::spawn(send_capture(connection.clone(), captured));
     let mut audio_playback = tokio::spawn(receive_playback(
         connection.clone(),
@@ -439,6 +469,8 @@ async fn session(
     let _ = serial.write_request_to_send(false);
     let _ = serial.write_data_terminal_ready(false);
     control_reader.abort();
+    #[cfg(target_os = "linux")]
+    spectrum.abort();
     audio_capture.abort();
     audio_playback.abort();
     // A handle the select above already completed must not be polled again.
