@@ -12,12 +12,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use cpal::{
-    self, Sample, SampleFormat,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
-};
+use cpal::traits::StreamTrait;
 use digirig_bridge::{
-    Control, FRAME_SAMPLES, SAMPLE_RATE, decode_audio, discovery, encode_audio, playout::Playout,
+    Control, audio, decode_audio, discovery, encode_audio, playout::Playout,
     read_control, transport, write_control,
 };
 use tokio::{
@@ -366,12 +363,8 @@ async fn serial_bridge(
 }
 
 fn list_audio() -> Result<()> {
-    let host = cpal::default_host();
-    for device in host.input_devices()? {
-        println!("input: {} [{}]", device.description()?, device.id()?);
-    }
-    for device in host.output_devices()? {
-        println!("output: {} [{}]", device.description()?, device.id()?);
+    for line in audio::list()? {
+        println!("{line}");
     }
     Ok(())
 }
@@ -408,75 +401,54 @@ impl Audio {
         period_frames: Option<u32>,
         correct_clock: bool,
     ) -> Result<AudioChannels> {
-        let host = cpal::default_host();
-        let input = select_device(host.input_devices()?, input_name)?;
-        let output = select_device(host.output_devices()?, output_name)?;
-        let input_config = input
-            .supported_input_configs()?
-            .find(|c| {
-                matches!(c.sample_format(), SampleFormat::I16 | SampleFormat::F32)
-                    && c.min_sample_rate() <= SAMPLE_RATE
-                    && c.max_sample_rate() >= SAMPLE_RATE
-            })
-            .context("input must support 48 kHz i16 or f32 audio")?
-            .with_sample_rate(SAMPLE_RATE);
-        let output_config = output
-            .supported_output_configs()?
-            .find(|c| {
-                matches!(c.sample_format(), SampleFormat::I16 | SampleFormat::F32)
-                    && c.min_sample_rate() <= SAMPLE_RATE
-                    && c.max_sample_rate() >= SAMPLE_RATE
-            })
-            .context("output must support 48 kHz i16 or f32 audio")?
-            .with_sample_rate(SAMPLE_RATE);
+        let input = audio::find_device(input_name, audio::Direction::Input)?;
+        let output = audio::find_device(output_name, audio::Direction::Output)?;
         let (capture_tx, capture_rx) = async_mpsc::channel(8);
         let (playback_tx, playback_rx) = mpsc::sync_channel::<(u32, Vec<u8>)>(16);
         let metrics = Arc::new(AudioMetrics::default());
-        let mut input_stream_config = input_config.config();
-        let mut output_stream_config = output_config.config();
-        if let Some(frames) = period_frames {
-            input_stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
-            output_stream_config.buffer_size = cpal::BufferSize::Fixed(frames);
-        }
-        let input_stream = match input_config.sample_format() {
-            SampleFormat::I16 => {
-                build_input::<i16>(&input, input_stream_config, capture_tx, metrics.clone())?
-            }
-            SampleFormat::F32 => {
-                build_input::<f32>(&input, input_stream_config, capture_tx, metrics.clone())?
-            }
-            _ => unreachable!(),
-        };
-        let output_stream = match output_config.sample_format() {
-            SampleFormat::I16 => build_output::<i16>(
-                &output,
-                output_stream_config,
-                playback_rx,
-                metrics.clone(),
-                correct_clock,
-            )?,
-            SampleFormat::F32 => build_output::<f32>(
-                &output,
-                output_stream_config,
-                playback_rx,
-                metrics.clone(),
-                correct_clock,
-            )?,
-            _ => unreachable!(),
-        };
+
+        let capture_metrics = metrics.clone();
+        let input_stream = audio::capture(
+            &input,
+            period_frames,
+            move |frame| {
+                let pcm = frame.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+                if capture_tx.try_send(pcm).is_err() {
+                    capture_metrics.capture_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            |error| eprintln!("audio input: {error}"),
+        )?;
+
+        let mut playout = Playout::new(correct_clock);
+        let playback_metrics = metrics.clone();
+        let output_stream = audio::playback(
+            &output,
+            period_frames,
+            move |frame| {
+                while let Ok((sequence, pcm)) = playback_rx.try_recv() {
+                    playout.push(sequence, &pcm);
+                }
+                playout.render(frame);
+                let stats = playout.stats();
+                let metrics = &playback_metrics;
+                metrics.missing.store(stats.missing, Ordering::Relaxed);
+                metrics.late.store(stats.late, Ordering::Relaxed);
+                metrics.rebuffer.store(stats.rebuffering, Ordering::Relaxed);
+                metrics.resync.store(stats.resyncs, Ordering::Relaxed);
+                metrics.target_ms.store((playout.target_frames() * 10) as u64, Ordering::Relaxed);
+                metrics.queued_ms.store((playout.buffered_frames() * 10) as u64, Ordering::Relaxed);
+                metrics.correction_ppm.store(playout.correction_ppm(), Ordering::Relaxed);
+            },
+            |error| eprintln!("audio output: {error}"),
+        )?;
         if period_frames.is_some() {
             eprintln!(
                 "audio periods in frames: input={} output={}",
-                input_stream
-                    .buffer_size()
-                    .map_or_else(|_| "unknown".to_owned(), |n| n.to_string()),
-                output_stream
-                    .buffer_size()
-                    .map_or_else(|_| "unknown".to_owned(), |n| n.to_string())
+                input_stream.buffer_size().map_or_else(|_| "unknown".to_owned(), |n| n.to_string()),
+                output_stream.buffer_size().map_or_else(|_| "unknown".to_owned(), |n| n.to_string())
             );
         }
-        input_stream.play()?;
-        output_stream.play()?;
         Ok((
             Self {
                 _input: input_stream,
@@ -487,103 +459,4 @@ impl Audio {
             metrics,
         ))
     }
-}
-
-fn build_input<T>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    capture: async_mpsc::Sender<Vec<u8>>,
-    metrics: Arc<AudioMetrics>,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample,
-    i16: cpal::FromSample<T>,
-{
-    let channels = config.channels as usize;
-    let mut frame = Vec::with_capacity(FRAME_SAMPLES * 2);
-    Ok(device.build_input_stream(
-        config,
-        move |data: &[T], _: &_| {
-            for sample in data
-                .chunks(channels)
-                .map(|chunk| i16::from_sample(chunk[0]))
-            {
-                frame.extend_from_slice(&sample.to_le_bytes());
-                if frame.len() == FRAME_SAMPLES * 2
-                    && capture
-                        .try_send(std::mem::replace(
-                            &mut frame,
-                            Vec::with_capacity(FRAME_SAMPLES * 2),
-                        ))
-                        .is_err()
-                {
-                    metrics.capture_dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        },
-        |error| eprintln!("audio input: {error}"),
-        None,
-    )?)
-}
-
-fn build_output<T>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    playback: mpsc::Receiver<(u32, Vec<u8>)>,
-    metrics: Arc<AudioMetrics>,
-    correct_clock: bool,
-) -> Result<cpal::Stream>
-where
-    T: cpal::SizedSample + cpal::FromSample<i16>,
-{
-    let channels = config.channels as usize;
-    let mut buffered = [0_i16; FRAME_SAMPLES];
-    let mut position = FRAME_SAMPLES;
-    let mut playout = Playout::new(correct_clock);
-    Ok(device.build_output_stream(
-        config,
-        move |data: &mut [T], _: &_| {
-            while let Ok((sequence, pcm)) = playback.try_recv() {
-                playout.push(sequence, &pcm);
-            }
-            for chunk in data.chunks_mut(channels) {
-                if position == FRAME_SAMPLES {
-                    playout.render(&mut buffered);
-                    position = 0;
-                }
-                chunk.fill(T::from_sample(buffered[position]));
-                position += 1;
-            }
-            let stats = playout.stats();
-            metrics.missing.store(stats.missing, Ordering::Relaxed);
-            metrics.late.store(stats.late, Ordering::Relaxed);
-            metrics.rebuffer.store(stats.rebuffering, Ordering::Relaxed);
-            metrics.resync.store(stats.resyncs, Ordering::Relaxed);
-            metrics
-                .target_ms
-                .store((playout.target_frames() * 10) as u64, Ordering::Relaxed);
-            metrics
-                .queued_ms
-                .store((playout.buffered_frames() * 10) as u64, Ordering::Relaxed);
-            metrics
-                .correction_ppm
-                .store(playout.correction_ppm(), Ordering::Relaxed);
-        },
-        |error| eprintln!("audio output: {error}"),
-        None,
-    )?)
-}
-
-fn select_device(devices: impl Iterator<Item = cpal::Device>, query: &str) -> Result<cpal::Device> {
-    let mut matching = devices.filter(|device| {
-        device.id().is_ok_and(|id| id.to_string() == query)
-            || device
-                .description()
-                .is_ok_and(|description| description.to_string().contains(query))
-    });
-    let device = matching.next().context("audio device not found")?;
-    if matching.next().is_some() {
-        bail!("audio device name is ambiguous");
-    }
-    Ok(device)
 }

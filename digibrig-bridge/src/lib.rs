@@ -7,6 +7,8 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+#[cfg(feature = "cpal")]
+pub mod audio;
 pub mod cat_ptt;
 #[cfg(feature = "clock-recovery-experiment")]
 pub mod clock_recovery;
