@@ -2,8 +2,11 @@ use std::{
     fs,
     net::SocketAddr,
     path::PathBuf,
-    process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+        mpsc as std_mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -11,16 +14,13 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use digirig_bridge::{
     Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, TX_LEAD_CAPACITY, TX_LEAD_MS,
-    cat_ptt::CatPtt, decode_audio, discovery::Advertisement, encode_audio, playout::Playout,
+    audio, cat_ptt::CatPtt, decode_audio, discovery::Advertisement, encode_audio, playout::Playout,
     transport, write_control,
 };
 use quinn::{Connection, rustls::pki_types::CertificateDer};
 use tokio::{
-    signal::unix::{SignalKind, signal},
-    sync::watch,
     io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    sync::{Notify, oneshot},
+    sync::{Notify, mpsc, watch},
     time,
 };
 use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
@@ -33,14 +33,16 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 struct Options {
     #[arg(long, default_value = "0.0.0.0:7443")]
     listen: SocketAddr,
-    #[arg(long)]
+    #[arg(long, default_value = "/etc/digirig/cert.pem")]
     certificate: PathBuf,
-    #[arg(long)]
+    #[arg(long, default_value = "/etc/digirig/key.pem")]
     private_key: PathBuf,
-    #[arg(long)]
+    #[arg(long, default_value = "/etc/digirig/token")]
     token_file: PathBuf,
     #[arg(long, default_value = "/dev/ttyUSB0")]
     serial: String,
+    /// Sound card: a cpal device ID, its device name on the default host (on Linux the ALSA
+    /// name, such as hw:Device,0), or a unique part of its description.
     #[arg(long, default_value = "hw:Device,0")]
     audio: String,
     /// ALSA card containing the Digirig's Auto Gain Control switch. By name: the index can
@@ -58,9 +60,9 @@ struct Options {
     /// Report audio buffering statistics every 30 seconds.
     #[arg(long)]
     stats: bool,
-    /// ALSA playback buffer in milliseconds, in addition to network buffering.
-    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(30..=200))]
-    playback_buffer_ms: u32,
+    /// Sound card period in 48 kHz frames: 480 is 10 ms.
+    #[arg(long, default_value_t = 480, value_parser = clap::value_parser!(u32).range(120..=4_800))]
+    audio_period_frames: u32,
     /// Experimentally correct playback clock drift; changes audio samples.
     #[cfg(feature = "clock-recovery-experiment")]
     #[arg(long)]
@@ -71,11 +73,27 @@ struct Options {
     /// Disable LAN service advertisement.
     #[arg(long)]
     no_mdns: bool,
+    /// List the sound cards' input and output devices and exit.
+    #[arg(long)]
+    list_audio: bool,
+    /// Capture from the sound card and play silence to it for this many seconds, report the
+    /// frames each way, and exit. Run it with the service stopped.
+    #[arg(long, value_name = "SECONDS")]
+    test_audio: Option<u64>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let options = Options::parse();
+    if options.list_audio {
+        for line in audio::list()? {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    if let Some(seconds) = options.test_audio {
+        return test_audio(&options, seconds);
+    }
     let certs = rustls_pemfile::certs(&mut fs::read(&options.certificate)?.as_slice())
         .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
     let cert = certs
@@ -111,9 +129,7 @@ async fn main() -> Result<()> {
     // Stopping the service must end the session through its teardown, or a keyed radio stays keyed.
     let (stop_tx, mut stop) = watch::channel(false);
     tokio::spawn(async move {
-        let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler");
-        tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+        stop_requested().await;
         let _ = stop_tx.send(true);
     });
     let mut retry = time::interval(Duration::from_millis(500));
@@ -290,42 +306,31 @@ async fn session(
     }
     disable_auto_gain(&options.mixer_card).await?;
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
-    let (playback_ready, playback_started) = oneshot::channel();
     let flush_playback = Arc::new(Notify::new());
-    let mut audio_playback = tokio::spawn(play_audio(
-        connection.clone(),
-        flush_playback.clone(),
-        options.audio.clone(),
-        options.stats,
-        options.playback_buffer_ms,
-        Playout::with_capacity(
+    let playout = Playout::with_capacity(
+        {
+            // A leading client keeps seconds of audio queued, which the queue-depth clock
+            // controller would read as drift; a 12.6 s FT8 burst drifts well under 1 ms.
+            #[cfg(feature = "clock-recovery-experiment")]
             {
-                // A leading client keeps seconds of audio queued, which the queue-depth clock
-                // controller would read as drift; a 12.6 s FT8 burst drifts well under 1 ms.
-                #[cfg(feature = "clock-recovery-experiment")]
-                {
-                    options.experimental_clock_recovery && !tx_lead
-                }
-                #[cfg(not(feature = "clock-recovery-experiment"))]
-                {
-                    false
-                }
-            },
-            if tx_lead { TX_LEAD_CAPACITY } else { 0 },
-        ),
-        playback_ready,
-    ));
-    // Do not release the client until the mixer, serial port, and playback task
-    // are ready; otherwise initial packets accumulate during device setup.
-    let playback_result = time::timeout(Duration::from_secs(3), playback_started)
-        .await
-        .context("playback setup timed out")
-        .and_then(|result| result.context("playback setup failed"));
-    if let Err(error) = playback_result {
-        control_reader.abort();
-        audio_playback.abort();
-        return Err(error);
-    }
+                options.experimental_clock_recovery && !tx_lead
+            }
+            #[cfg(not(feature = "clock-recovery-experiment"))]
+            {
+                false
+            }
+        },
+        if tx_lead { TX_LEAD_CAPACITY } else { 0 },
+    );
+    // Do not release the client until the mixer, serial port, and sound card are ready;
+    // otherwise initial packets accumulate during device setup.
+    let (sound, mut sound_errors, captured, playback) = match SoundCard::open(options, playout) {
+        Ok(card) => card,
+        Err(error) => {
+            control_reader.abort();
+            return Err(error);
+        }
+    };
     if let Err(error) = write_control(
         &mut control_out,
         &Control::Ready {
@@ -338,10 +343,15 @@ async fn session(
     .await
     {
         control_reader.abort();
-        audio_playback.abort();
         return Err(error.into());
     }
-    let mut audio_capture = tokio::spawn(capture_audio(connection.clone(), options.audio.clone()));
+    let mut audio_capture = tokio::spawn(send_capture(connection.clone(), captured));
+    let mut audio_playback = tokio::spawn(receive_playback(
+        connection.clone(),
+        flush_playback.clone(),
+        playback,
+        options.stats,
+    ));
     let mut cat_ptt = CatPtt::default();
     let result = async {
         let mut buf = [0; 1024];
@@ -408,6 +418,15 @@ async fn session(
                 _ = stop.changed() => bail!("service stopping"),
                 result = &mut audio_capture => { result??; bail!("audio capture stopped"); }
                 result = &mut audio_playback => { result??; bail!("audio playback stopped"); }
+                Some((side, error)) = sound_errors.recv() => {
+                    // A brief overrun or underrun is logged; anything else ends the session.
+                    if error.kind() != cpal::ErrorKind::Xrun { bail!("sound card {side}: {error}"); }
+                    eprintln!("sound card {side} {}", if side == "capture" {
+                        "overrun: audio was lost before numbering, so later audio reaches the client early"
+                    } else {
+                        "underrun: the radio got a gap in the transmit audio"
+                    });
+                }
             }
         }
     }.await;
@@ -422,10 +441,11 @@ async fn session(
     control_reader.abort();
     audio_capture.abort();
     audio_playback.abort();
-    // Dropping the tasks kills arecord/aplay; wait for that before the next session opens the card.
     // A handle the select above already completed must not be polled again.
     if !audio_capture.is_finished() { let _ = audio_capture.await; }
     if !audio_playback.is_finished() { let _ = audio_playback.await; }
+    // Close the card before the next session opens it.
+    drop(sound);
     connection.close(0_u32.into(), b"session ended");
     if cat_ptt.is_armed() {
         eprintln!("CAT teardown pending; retrying until the serial port comes back");
@@ -441,8 +461,11 @@ async fn reply<W: tokio::io::AsyncWrite + Unpin>(out: &mut W, message: &Control)
     Ok(())
 }
 
+/// The Digirig's automatic gain distorts FT8. On Linux it is an ALSA mixer switch; other systems
+/// set it once in their own sound settings.
+#[cfg(target_os = "linux")]
 async fn disable_auto_gain(card: &str) -> Result<()> {
-    let output = Command::new("amixer")
+    let output = tokio::process::Command::new("amixer")
         .env("LC_ALL", "C")
         .args(["-c", card, "sset", "Auto Gain Control", "off"])
         .output()
@@ -454,39 +477,200 @@ async fn disable_auto_gain(card: &str) -> Result<()> {
     Ok(())
 }
 
-async fn capture_audio(connection: Connection, device: String) -> Result<()> {
-    let mut process = Command::new("arecord")
-        .args([
-            "-q", "-D", &device, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "1", "-F",
-            "10000", "-B", "40000",
-        ])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut output = process.stdout.take().context("capture stdout missing")?;
-    let mut frame = [0_u8; PCM_BYTES];
-    let mut sequence = 0_u32;
+#[cfg(not(target_os = "linux"))]
+async fn disable_auto_gain(_card: &str) -> Result<()> {
+    Ok(())
+}
+
+/// Check that the sound card captures and plays at 48 kHz, step by step.
+fn test_audio(options: &Options, seconds: u64) -> Result<()> {
+    let period = Some(options.audio_period_frames);
+    let captured = Arc::new(AtomicU64::new(0));
+    let played = Arc::new(AtomicU64::new(0));
+    eprintln!("finding input {:?}", options.audio);
+    let input = audio::find_device(&options.audio, audio::Direction::Input)?;
+    eprintln!("finding output {:?}", options.audio);
+    let output = audio::find_device(&options.audio, audio::Direction::Output)?;
+    eprintln!("opening capture");
+    let counter = captured.clone();
+    let _capture = audio::capture(&input, period, move |_| { counter.fetch_add(1, Ordering::Relaxed); },
+        |error| eprintln!("capture error: {error}"))?;
+    eprintln!("opening playback");
+    let counter = played.clone();
+    let _playback = audio::playback(&output, period, move |frame| {
+        frame.fill(0);
+        counter.fetch_add(1, Ordering::Relaxed);
+    }, |error| eprintln!("playback error: {error}"))?;
+    eprintln!("running for {seconds} s");
+    std::thread::sleep(Duration::from_secs(seconds));
+    let expected = seconds * 100;
+    println!("10 ms frames in {seconds} s: captured {}, played {} (expected about {expected} each)",
+        captured.load(Ordering::Relaxed), played.load(Ordering::Relaxed));
+    Ok(())
+}
+
+/// SIGTERM from the service manager, or Ctrl-C.
+#[cfg(unix)]
+async fn stop_requested() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut interrupt = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    tokio::select! { _ = terminate.recv() => {}, _ = interrupt.recv() => {} }
+}
+
+#[cfg(not(unix))]
+async fn stop_requested() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// One captured 10 ms frame, numbered on the audio thread.
+type Captured = (u32, [i16; FRAME_SAMPLES]);
+
+/// Received TX audio on its way to the playback callback, tagged with the flush generation
+/// it arrived in, so audio queued before a flush is never played after it.
+struct Packet {
+    generation: u64,
+    sequence: u32,
+    pcm: Vec<u8>,
+}
+
+/// Playback figures for the stats line, written by the playback callback.
+#[derive(Default)]
+struct PlaybackStats {
+    flushes: AtomicU64,
+    received: AtomicU64,
+    late: AtomicU64,
+    duplicates: AtomicU64,
+    missing: AtomicU64,
+    rebuffering: AtomicU64,
+    resyncs: AtomicU64,
+    target_ms: AtomicU64,
+    queued_ms: AtomicU64,
+    correction_ppm: AtomicI64,
+    /// Packets the callback had no room for.
+    dropped: AtomicU64,
+}
+
+/// Receive side of the playback callback: packets, and the stats it keeps.
+struct PlaybackLink {
+    packets: std_mpsc::SyncSender<Packet>,
+    stats: Arc<PlaybackStats>,
+}
+
+/// The session's sound card. Capture frames are numbered on the audio thread, so a frame the
+/// network side has no room for leaves a gap the client plays as silence rather than shifting
+/// the audio after it. Playback renders received TX audio when the card asks for it.
+struct SoundCard {
+    _capture: cpal::Stream,
+    _playback: cpal::Stream,
+}
+
+type SoundCardChannels = (
+    SoundCard,
+    mpsc::UnboundedReceiver<(&'static str, cpal::Error)>,
+    mpsc::Receiver<Captured>,
+    PlaybackLink,
+);
+
+impl SoundCard {
+    fn open(options: &Options, mut playout: Playout) -> Result<SoundCardChannels> {
+        let period = Some(options.audio_period_frames);
+        let (errors, error_rx) = mpsc::unbounded_channel();
+
+        let (captured, captured_rx) = mpsc::channel::<Captured>(64);
+        let mut sequence = 0_u32;
+        let capture_errors = errors.clone();
+        let capture = audio::capture(
+            &audio::find_device(&options.audio, audio::Direction::Input)?,
+            period,
+            move |frame| {
+                // A full queue drops the frame but keeps its number: the client sees the gap.
+                let _ = captured.try_send((sequence, *frame));
+                sequence = sequence.wrapping_add(1);
+            },
+            move |error| {
+                let _ = capture_errors.send(("capture", error));
+            },
+        )
+        .context("open the sound card for capture")?;
+
+        // Seconds of TX lead can arrive in a burst between callbacks.
+        let (packets, packet_rx) = std_mpsc::sync_channel::<Packet>(512);
+        let stats = Arc::new(PlaybackStats::default());
+        let shared = stats.clone();
+        let mut generation = 0;
+        let playback = audio::playback(
+            &audio::find_device(&options.audio, audio::Direction::Output)?,
+            period,
+            move |frame| {
+                let current = shared.flushes.load(Ordering::Acquire);
+                if current != generation {
+                    playout.reset();
+                    generation = current;
+                }
+                while let Ok(packet) = packet_rx.try_recv() {
+                    if packet.generation == generation {
+                        playout.push(packet.sequence, &packet.pcm);
+                    }
+                }
+                playout.render(frame);
+                let figures = playout.stats();
+                shared.received.store(figures.received, Ordering::Relaxed);
+                shared.late.store(figures.late, Ordering::Relaxed);
+                shared.duplicates.store(figures.duplicates, Ordering::Relaxed);
+                shared.missing.store(figures.missing, Ordering::Relaxed);
+                shared.rebuffering.store(figures.rebuffering, Ordering::Relaxed);
+                shared.resyncs.store(figures.resyncs, Ordering::Relaxed);
+                shared.target_ms.store(playout.target_frames() as u64 * 10, Ordering::Relaxed);
+                shared.queued_ms.store(playout.buffered_frames() as u64 * 10, Ordering::Relaxed);
+                shared.correction_ppm.store(playout.correction_ppm(), Ordering::Relaxed);
+            },
+            move |error| {
+                let _ = errors.send(("playback", error));
+            },
+        )
+        .context("open the sound card for playback")?;
+        Ok((
+            Self { _capture: capture, _playback: playback },
+            error_rx,
+            captured_rx,
+            PlaybackLink { packets, stats },
+        ))
+    }
+}
+
+/// Send captured frames to the client as they come from the sound card.
+async fn send_capture(connection: Connection, mut captured: mpsc::Receiver<Captured>) -> Result<()> {
     let mut loss = CaptureLoss::default();
-    loop {
-        output.read_exact(&mut frame).await?;
-        if let Some(lost_ms) = loss.frame(Instant::now()) {
-            eprintln!("audio capture lost about {lost_ms} ms (ALSA overrun) before frame {sequence}; \
+    let mut expected: Option<u32> = None;
+    let mut bytes = [0_u8; PCM_BYTES];
+    while let Some((sequence, frame)) = captured.recv().await {
+        if let Some(lost_ms) = loss.frame(sequence, Instant::now()) {
+            eprintln!("audio capture lost about {lost_ms} ms before frame {sequence}; \
                        the audio after it reaches the client that much early");
         }
-        connection.send_datagram(encode_audio(sequence, &frame).unwrap().into())?;
-        sequence = sequence.wrapping_add(1);
+        if let Some(gap) = expected.map(|next| sequence.wrapping_sub(next)).filter(|&gap| gap > 0) {
+            eprintln!("audio capture: {gap} frames had no room to be sent; the client plays silence for them");
+        }
+        expected = Some(sequence.wrapping_add(1));
+        for (out, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(frame) {
+            *out = sample.to_le_bytes();
+        }
+        connection.send_datagram(encode_audio(sequence, &bytes).unwrap().into())?;
     }
+    bail!("audio capture stopped")
 }
 
 /// Detects capture audio lost before frames are numbered, which the client cannot see.
 ///
-/// A stall longer than arecord's buffer overruns ALSA and drops samples, so frames read fall
-/// behind the clock for good. Reads also bunch up after scheduling delays, but catch up within
-/// a second, so each second's least lag is compared with the previous second's: a step of
-/// `STEP_MS` is lost audio, while the sound card's slow clock drift never accumulates.
+/// When the sound card overruns, it drops samples, so frame numbers fall behind the clock for
+/// good. Frames also arrive bunched after scheduling delays, but catch up within a second, so
+/// each second's least lag is compared with the previous second's: a step of `STEP_MS` is lost
+/// audio, while the sound card's slow clock drift never accumulates. Counting by frame number
+/// leaves out frames that were captured but had no room to be sent.
 #[derive(Default)]
 struct CaptureLoss {
-    first: Option<Instant>,
+    first: Option<(u32, Instant)>,
     frames: u64,
     floor: Option<i64>,
     previous_floor: Option<i64>,
@@ -497,9 +681,10 @@ impl CaptureLoss {
     const WINDOW_FRAMES: u64 = 100;
     const STEP_MS: i64 = 20;
 
-    fn frame(&mut self, now: Instant) -> Option<i64> {
-        let first = *self.first.get_or_insert(now);
-        let lag = (now - first).as_millis() as i64 - self.frames as i64 * Self::FRAME_MS;
+    fn frame(&mut self, sequence: u32, now: Instant) -> Option<i64> {
+        let (first_sequence, first_time) = *self.first.get_or_insert((sequence, now));
+        let index = i64::from(sequence.wrapping_sub(first_sequence));
+        let lag = (now - first_time).as_millis() as i64 - index * Self::FRAME_MS;
         self.frames += 1;
         self.floor = Some(self.floor.map_or(lag, |floor| floor.min(lag)));
         if !self.frames.is_multiple_of(Self::WINDOW_FRAMES) {
@@ -512,34 +697,16 @@ impl CaptureLoss {
     }
 }
 
-/// `flush` drops queued TX audio; it is signalled when the client keys or releases PTT.
-async fn play_audio(
+/// Pass received TX audio to the playback callback. `flush` drops what is queued; it is
+/// signalled when the client keys or releases PTT.
+async fn receive_playback(
     connection: Connection,
     flush: Arc<Notify>,
-    device: String,
+    link: PlaybackLink,
     report_stats: bool,
-    buffer_ms: u32,
-    mut playout: Playout,
-    ready: oneshot::Sender<()>,
 ) -> Result<()> {
-    let buffer_us = (buffer_ms * 1_000).to_string();
-    let mut process = Command::new("aplay")
-        .args([
-            "-q", "-D", &device, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2", "-F",
-            "10000", "-B", &buffer_us,
-        ])
-        .stdin(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut input = process.stdin.take().context("playback stdin missing")?;
-    let _ = ready.send(());
-    let mut playback_clock = time::interval(Duration::from_millis(10));
-    // Skip, not Burst: catching up a stall would queue the missed blocks in aplay's pipe, and
-    // that extra latency would stay for the rest of the session.
-    playback_clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let PlaybackLink { packets, stats } = link;
     let mut stats_clock = time::interval(Duration::from_secs(30));
-    let mut mono = [0_i16; FRAME_SAMPLES];
-    let mut stereo = [0_u8; PCM_BYTES * 2];
     let mut last_arrival: Option<Instant> = None;
     let mut max_gap = Duration::ZERO;
     loop {
@@ -550,24 +717,19 @@ async fn play_audio(
                     let now = Instant::now();
                     if let Some(previous) = last_arrival { max_gap = max_gap.max(now.duration_since(previous)); }
                     last_arrival = Some(now);
-                    playout.push(sequence, &pcm);
+                    let generation = stats.flushes.load(Ordering::Acquire);
+                    if packets.try_send(Packet { generation, sequence, pcm: pcm.to_vec() }).is_err() {
+                        stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
-            _ = flush.notified() => playout.reset(),
-            _ = playback_clock.tick() => {
-                playout.render(&mut mono);
-                for (sample, out) in mono.iter().zip(stereo.as_chunks_mut::<4>().0) {
-                    let sample = sample.to_le_bytes();
-                    out[..2].copy_from_slice(&sample);
-                    out[2..].copy_from_slice(&sample);
-                }
-                time::timeout(Duration::from_millis(30), input.write_all(&stereo)).await??;
-            }
+            _ = flush.notified() => { stats.flushes.fetch_add(1, Ordering::AcqRel); }
             _ = stats_clock.tick(), if report_stats => {
-                let stats = playout.stats();
-                eprintln!("audio rx={} late={} duplicate={} missing={} rebuffer={} resync={} target_ms={} queued_ms={} correction_ppm={} max_gap_ms={}",
-                    stats.received, stats.late, stats.duplicates, stats.missing, stats.rebuffering, stats.resyncs,
-                    playout.target_frames() * 10, playout.buffered_frames() * 10, playout.correction_ppm(), max_gap.as_millis());
+                let get = |value: &AtomicU64| value.load(Ordering::Relaxed);
+                eprintln!("audio rx={} late={} duplicate={} missing={} rebuffer={} resync={} target_ms={} queued_ms={} correction_ppm={} max_gap_ms={} dropped={}",
+                    get(&stats.received), get(&stats.late), get(&stats.duplicates), get(&stats.missing),
+                    get(&stats.rebuffering), get(&stats.resyncs), get(&stats.target_ms), get(&stats.queued_ms),
+                    stats.correction_ppm.load(Ordering::Relaxed), max_gap.as_millis(), get(&stats.dropped));
                 max_gap = Duration::ZERO;
             }
         }
@@ -602,25 +764,32 @@ mod capture_loss_tests {
 
     use super::CaptureLoss;
 
-    /// Feed `count` frames 10 ms apart from `at` ms, each read `late(i)` ms late.
-    fn feed(loss: &mut CaptureLoss, start: Instant, at: u64, count: u64, late: impl Fn(u64) -> u64) -> Vec<i64> {
+    /// Feed `count` frames numbered from `first`, 10 ms apart from `at` ms, each `late(i)` ms late.
+    fn feed(loss: &mut CaptureLoss, start: Instant, first: u32, at: u64, count: u32,
+            late: impl Fn(u64) -> u64) -> Vec<i64> {
         (0..count)
-            .filter_map(|i| loss.frame(start + Duration::from_millis(at + i * 10 + late(i))))
+            .filter_map(|i| {
+                let i_ms = u64::from(i);
+                loss.frame(first + i, start + Duration::from_millis(at + i_ms * 10 + late(i_ms)))
+            })
             .collect()
     }
 
     #[test]
-    fn bunched_reads_and_drift_are_not_loss_but_an_overrun_is() {
+    fn an_overrun_is_loss_but_bunched_reads_drift_and_numbered_gaps_are_not() {
         let start = Instant::now();
         let mut loss = CaptureLoss::default();
-        // Reads held back up to 80 ms that then catch up, plus slow clock drift: nothing lost.
-        let quiet = feed(&mut loss, start, 0, 500, |i| {
+        // Frames held back up to 80 ms that then catch up, plus slow clock drift.
+        let quiet = feed(&mut loss, start, 0, 0, 500, |i| {
             let held = if i % 100 < 8 { 80 - i % 100 * 10 } else { 0 };
             held + i / 1_000
         });
         assert!(quiet.is_empty(), "reported {quiet:?}");
-        // 60 ms of audio never arrives: every later frame comes 60 ms after its count.
-        let lost = feed(&mut loss, start, 5_000 + 60, 300, |_| 0);
+        // Frames 500-505 had no room to be sent: their numbers are skipped, nothing is shifted.
+        let skipped = feed(&mut loss, start, 506, 5_060, 300, |_| 0);
+        assert!(skipped.is_empty(), "numbered gap reported as loss: {skipped:?}");
+        // The card drops 60 ms before numbering: frame 806 comes 60 ms after its count.
+        let lost = feed(&mut loss, start, 806, 8_120, 300, |_| 0);
         assert_eq!(lost.len(), 1, "reported {lost:?}");
         assert!((55..=65).contains(&lost[0]), "reported {lost:?}");
     }

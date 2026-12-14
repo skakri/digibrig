@@ -64,6 +64,17 @@ cargo build --locked --release --features cpal --bin digibrig-client
 cargo test --features cpal
 ```
 
+`build-router.sh` builds the router with cpal against the image's libasound. It
+links OpenWrt's shared musl, whose `time_t` is 64-bit on 32-bit ARM, and the
+`libc` crate is told so; `vendor/alsa-0.11.0` carries the one fix `alsa` 0.11 needs
+for that (see its `PATCHED.md`).
+
+On the router, `digibrig-router --list-audio` lists the sound devices, and with the
+service stopped `digibrig-router --test-audio 5` captures and plays silence for
+five seconds and reports the frames each way. `--audio` selects the device: an
+ALSA card name such as the default `hw:Device,0`, a cpal device ID from the list,
+or part of a device's description.
+
 On Windows, install Rust and a compatible C toolchain, then use the same `cargo
 build --locked --release --features cpal --bin digibrig-client` command. The
 client uses WASAPI on Windows and ALSA on Linux. On this PC, ALSA routes the
@@ -175,9 +186,12 @@ Each receiver has an adaptive jitter buffer. Its target starts at 40 ms, grows
 when frames are missing, and falls slowly after a stable period, between 20 and
 120 ms. With experimental clock recovery enabled, the actual queue can shrink
 gradually as the target falls; without it, no queued samples are discarded solely
-to reduce the target. The router playback also has a 60 ms
-ALSA buffer by default; `--playback-buffer-ms` changes it within 30–200 ms.
-These figures are not end-to-end latency measurements.
+to reduce the target. The router captures and plays through cpal (ALSA on
+OpenWrt) in 10 ms periods by default; `--audio-period-frames` changes the period.
+It numbers capture frames on the audio thread, so a frame the network side has no
+room for leaves a numbered gap the client fills with silence, and the audio after
+it keeps its timing. Sound card overruns and underruns are logged. These figures
+are not end-to-end latency measurements.
 
 Use `./scripts/digibrig.sh --baud 19200 --stats` for client counters every 30
 seconds. The router service logs its counters on the same interval; inspect them
