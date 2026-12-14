@@ -378,3 +378,11 @@ at the initial 2x send rate). Release discards queued and partial frames.
 The periodic `rendered` counter counts frames handed to audio playout.
 It does not measure RF output. Compare cumulative counter deltas after
 release, since a stream may finish while the output queue still drains.
+
+The TX delivery line reports the largest gap between complete TX01 frames.
+`before_frame` is the zero-based frame ending that gap. `udp_delta` counts all
+connection datagrams processed between samples, including the one ending the gap.
+`queue_at_gap_ms` samples the playback queue before adding the frame.
+`min_playing_queue_ms` is the smallest such sample after rendering starts,
+excluding the final drain. It is -1 if playback had not started at the last
+sample. These measurements do not identify carrier loss or RF quality.

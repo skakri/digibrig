@@ -804,6 +804,35 @@ fn record_gap(stats: &PlaybackStats, last: &mut Option<Instant>) {
     }
 }
 
+// Samples taken just before enqueueing each complete frame. UDP deltas
+// include the rest of the connection and the packet ending the gap.
+#[derive(Default)]
+struct DeliveryTrace {
+    last: Option<(Instant, u64)>,
+    longest: Duration,
+    frame: u32,
+    udp_delta: u64,
+    queue_at_gap: u64,
+    min_queue: Option<u64>,
+}
+
+impl DeliveryTrace {
+    fn sample(&mut self, now: Instant, frame: u32, udp: u64, queued: u64, playing: bool) {
+        if playing {
+            self.min_queue = Some(self.min_queue.map_or(queued, |old| old.min(queued)));
+        }
+        if let Some((previous, before)) = self.last.replace((now, udp)) {
+            let gap = now.duration_since(previous);
+            if gap > self.longest {
+                self.longest = gap;
+                self.frame = frame;
+                self.udp_delta = udp.saturating_sub(before);
+                self.queue_at_gap = queued;
+            }
+        }
+    }
+}
+
 // Read separately from the control loop. Never transfer an unfinished read to
 // a new window, even if the first bytes were retransmitted after release.
 async fn receive_streams(
@@ -830,6 +859,7 @@ async fn receive_streams(
         let mut frame = [0; PCM_BYTES + digirig_bridge::AUDIO_HEADER_BYTES];
         let rendered = stats.rendered.load(Ordering::Acquire);
         let mut first = None;
+        let mut trace = DeliveryTrace::default();
         let mut count = 0u32;
         let missing = stats.missing.load(Ordering::Acquire);
         let read = async {
@@ -845,6 +875,10 @@ async fn receive_streams(
                 // played yet. The client allows 250 ms for the final drain.
                 let origin = first.get_or_insert_with(Instant::now);
                 if origin.elapsed() > Duration::from_millis(count as u64 * 10 + 250) { break; }
+                let now = Instant::now();
+                trace.sample(now, sequence, connection.stats().udp_rx.datagrams,
+                    stats.queued_ms.load(Ordering::Relaxed),
+                    stats.rendered.load(Ordering::Acquire) > rendered);
                 record_gap(stats, &mut last);
                 if packets.try_send(Packet { generation, sequence, pcm: pcm.to_vec() }).is_err() {
                     stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -858,6 +892,9 @@ async fn receive_streams(
             result = window.changed() => { result?; }
             _ = read => {}
         }
+        eprintln!("TX delivery epoch={generation} max_gap_ms={} before_frame={} udp_delta={} queue_at_gap_ms={} min_playing_queue_ms={}",
+            trace.longest.as_millis(), trace.frame, trace.udp_delta, trace.queue_at_gap,
+            trace.min_queue.map_or(-1, |v| v as i64));
         eprintln!("TX stream epoch={generation} received={count} rendered={} queued_ms={}",
             stats.rendered.load(Ordering::Acquire).saturating_sub(rendered),
             stats.queued_ms.load(Ordering::Acquire));
@@ -967,6 +1004,20 @@ mod capture_loss_tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+
+    #[test]
+    fn gap_diagnostics_exclude_startup_from_queue_minimum() {
+        let mut trace = DeliveryTrace::default();
+        let start = Instant::now();
+        trace.sample(start, 0, 100, 0, false);
+        trace.sample(start + Duration::from_millis(5), 1, 101, 10, false);
+        trace.sample(start + Duration::from_millis(359), 2, 118, 150, true);
+        trace.sample(start + Duration::from_millis(370), 3, 119, 140, true);
+        assert_eq!(trace.longest.as_millis(), 354);
+        assert_eq!((trace.frame, trace.udp_delta, trace.queue_at_gap), (2, 17, 150));
+        assert_eq!(trace.min_queue, Some(140));
+    }
+
     use quinn::rustls::pki_types::PrivatePkcs8KeyDer;
 
     async fn stream(peer: &Connection, epoch: u64) -> quinn::SendStream {
