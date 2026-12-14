@@ -1,20 +1,24 @@
 #!/bin/sh
 
-[ "$ACTION" = add ] || exit 0
-case "${DEVNAME:-}" in
-    *controlC*) ;;
-    *) exit 0 ;;
-esac
+if [ "${1:-}" != startup ]; then
+    [ "$ACTION" = add ] || exit 0
+    case "${DEVNAME:-}" in
+        *controlC*) ;;
+        *) exit 0 ;;
+    esac
+fi
 
 # The sound-control hotplug event can precede full ALSA mixer registration.
 (
     for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        if lsusb -d 0d8c:0012 2>/dev/null | grep -q . && \
-           amixer -c Device cset name='Speaker Playback Volume' 100% >/dev/null 2>&1 && \
-           amixer -c Device cset name='Mic Capture Volume' 6 >/dev/null 2>&1 && \
-           amixer -c Device sset 'Auto Gain Control' off >/dev/null 2>&1; then
-            exit 0
-        fi
+        for device in /proc/asound/card*/usbid; do
+            [ -r "$device" ] && [ "$(cat "$device")" = 0d8c:0012 ] || continue
+            card=${device%/usbid}
+            card=${card##*card}
+            amixer -c "$card" cset name='Speaker Playback Volume' 100% >/dev/null 2>&1 &&
+            amixer -c "$card" cset name='Mic Capture Volume' 6 >/dev/null 2>&1 &&
+            amixer -c "$card" sset 'Auto Gain Control' off >/dev/null 2>&1 && exit 0
+        done
         sleep 1
     done
     logger -t digirig 'Could not configure Digirig mixer after sound hotplug'

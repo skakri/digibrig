@@ -136,9 +136,16 @@ where
     let channels = usize::from(config.channels);
     let mut collected = [0_i16; FRAME_SAMPLES];
     let mut filled = 0;
+    let reset = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mark = reset.clone();
+    let mut error = error;
     Ok(device.build_input_stream(
         config,
         move |data: &[T], _: &_| {
+            // A partial frame must never splice audio from opposite sides of an xrun.
+            if reset.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                filled = 0;
+            }
             for sample in data.chunks(channels).map(|samples| i16::from_sample(samples[0])) {
                 collected[filled] = sample;
                 filled += 1;
@@ -148,7 +155,12 @@ where
                 }
             }
         },
-        error,
+        move |failure: cpal::Error| {
+            if failure.kind() == cpal::ErrorKind::Xrun {
+                mark.store(true, std::sync::atomic::Ordering::Release);
+            }
+            error(failure);
+        },
         None,
     )?)
 }
@@ -161,10 +173,25 @@ pub fn playback(
     render: impl FnMut(&mut [i16; FRAME_SAMPLES]) + Send + 'static,
     error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream> {
+    playback_with_epoch(device, period_frames, || 0, {
+        let mut render = render;
+        move |frame| { render(frame); 0 }
+    }, error)
+}
+
+/// Discard an unfinished software frame when the control thread flushes audio.
+/// The renderer returns the epoch actually rendered, which can change during drain.
+pub fn playback_with_epoch(
+    device: &cpal::Device,
+    period_frames: Option<u32>,
+    epoch: impl Fn() -> u64 + Send + 'static,
+    render: impl FnMut(&mut [i16; FRAME_SAMPLES]) -> u64 + Send + 'static,
+    error: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream> {
     let (config, format) = config(device.supported_output_configs()?, period_frames)?;
     let stream = match format {
-        SampleFormat::I16 => build_playback::<i16>(device, config, render, error)?,
-        SampleFormat::F32 => build_playback::<f32>(device, config, render, error)?,
+        SampleFormat::I16 => build_playback::<i16>(device, config, epoch, render, error)?,
+        SampleFormat::F32 => build_playback::<f32>(device, config, epoch, render, error)?,
         _ => unreachable!("config() accepts only i16 and f32"),
     };
     stream.play()?;
@@ -174,25 +201,20 @@ pub fn playback(
 fn build_playback<T>(
     device: &cpal::Device,
     config: StreamConfig,
-    mut render: impl FnMut(&mut [i16; FRAME_SAMPLES]) + Send + 'static,
+    epoch: impl Fn() -> u64 + Send + 'static,
+    render: impl FnMut(&mut [i16; FRAME_SAMPLES]) -> u64 + Send + 'static,
     error: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<i16>,
 {
     let channels = usize::from(config.channels);
-    let mut rendered = [0_i16; FRAME_SAMPLES];
-    let mut position = FRAME_SAMPLES;
+    let mut next = playback_samples(epoch, render);
     Ok(device.build_output_stream(
         config,
         move |data: &mut [T], _: &_| {
             for samples in data.chunks_mut(channels) {
-                if position == FRAME_SAMPLES {
-                    render(&mut rendered);
-                    position = 0;
-                }
-                samples.fill(T::from_sample(rendered[position]));
-                position += 1;
+                samples.fill(T::from_sample(next()));
             }
         },
         error,
@@ -200,8 +222,49 @@ where
     )?)
 }
 
+fn playback_samples(
+    epoch: impl Fn() -> u64,
+    mut render: impl FnMut(&mut [i16; FRAME_SAMPLES]) -> u64,
+) -> impl FnMut() -> i16 {
+    let mut rendered = [0_i16; FRAME_SAMPLES];
+    let mut position = FRAME_SAMPLES;
+    let mut rendered_epoch = 0;
+    move || {
+        if position == FRAME_SAMPLES || rendered_epoch != epoch() {
+            rendered_epoch = render(&mut rendered);
+            if rendered_epoch != epoch() {
+                rendered.fill(0);
+            }
+            position = 0;
+        }
+        let sample = rendered[position];
+        position += 1;
+        sample
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flush_discards_partial_and_in_flight_frames() {
+        let epoch = std::cell::Cell::new(1);
+        let mut next = super::playback_samples(|| epoch.get(), |frame| {
+            let generation = epoch.get();
+            frame.fill(generation as i16);
+            if generation == 3 {
+                epoch.set(4);
+            }
+            generation
+        });
+        assert_eq!(next(), 1);
+        epoch.set(2);
+        assert_eq!(next(), 2);
+        epoch.set(3);
+        assert_eq!(next(), 0);
+        assert_eq!(next(), 4);
+    }
+
+
     use super::alsa_card_numbered;
 
     #[test]

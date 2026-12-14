@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ use digirig_bridge::{
 use quinn::{Connection, rustls::pki_types::CertificateDer};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Notify, mpsc, watch},
+    sync::{mpsc, watch},
     time,
 };
 use tokio_serial::{SerialPort, SerialPortBuilderExt, SerialStream};
@@ -334,7 +334,6 @@ async fn session(
     let options = &resolve_audio(options)?;
     disable_auto_gain(&options.mixer_card).await?;
     let (control_reader, mut control_messages) = transport::control_messages(control_in);
-    let flush_playback = Arc::new(Notify::new());
     let playout = Playout::with_capacity(
         {
             // A leading client keeps seconds of audio queued, which the queue-depth clock
@@ -376,9 +375,9 @@ async fn session(
     #[cfg(target_os = "linux")]
     let spectrum = tokio::spawn(panadapter::serve(connection.clone()));
     let mut audio_capture = tokio::spawn(send_capture(connection.clone(), captured));
+    let flush_playback = playback.stats.clone();
     let mut audio_playback = tokio::spawn(receive_playback(
         connection.clone(),
-        flush_playback.clone(),
         playback,
         options.stats,
     ));
@@ -411,13 +410,13 @@ async fn session(
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
                     Control::TeardownArm => {
-                        flush_playback.notify_one();
+                        flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                         cat_ptt.arm_registered(Instant::now())?;
                         reply(&mut control_out, &Control::TeardownState { armed: true }).await?;
                     }
                     Control::TeardownKeepalive => cat_ptt.refresh(Instant::now()),
                     Control::TeardownRun => {
-                        flush_playback.notify_one();
+                        flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                         cat_ptt.run_registered(&mut serial, Instant::now()).await?;
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
@@ -610,17 +609,22 @@ impl SoundCard {
         let (errors, error_rx) = mpsc::unbounded_channel();
 
         let (captured, captured_rx) = mpsc::channel::<Captured>(64);
-        let mut sequence = 0_u32;
+        let mut clock = CaptureClock::default();
+        let overrun = Arc::new(AtomicBool::new(false));
+        let mark_overrun = overrun.clone();
         let capture_errors = errors.clone();
         let capture = audio::capture(
             &audio::find_device(&options.audio, audio::Direction::Input)?,
             period,
             move |frame| {
                 // A full queue drops the frame but keeps its number: the client sees the gap.
+                let sequence = clock.next(Instant::now(), overrun.swap(false, Ordering::AcqRel));
                 let _ = captured.try_send((sequence, *frame));
-                sequence = sequence.wrapping_add(1);
             },
             move |error| {
+                if error.kind() == cpal::ErrorKind::Xrun {
+                    mark_overrun.store(true, Ordering::Release);
+                }
                 let _ = capture_errors.send(("capture", error));
             },
         )
@@ -631,9 +635,11 @@ impl SoundCard {
         let stats = Arc::new(PlaybackStats::default());
         let shared = stats.clone();
         let mut generation = 0;
-        let playback = audio::playback(
+        let epoch = stats.clone();
+        let playback = audio::playback_with_epoch(
             &audio::find_device(&options.audio, audio::Direction::Output)?,
             period,
+            move || epoch.flushes.load(Ordering::Acquire),
             move |frame| {
                 let current = shared.flushes.load(Ordering::Acquire);
                 if current != generation {
@@ -641,6 +647,13 @@ impl SoundCard {
                     generation = current;
                 }
                 while let Ok(packet) = packet_rx.try_recv() {
+                    if packet.generation != generation {
+                        let current = shared.flushes.load(Ordering::Acquire);
+                        if current != generation {
+                            playout.reset();
+                            generation = current;
+                        }
+                    }
                     if packet.generation == generation {
                         playout.push(packet.sequence, &packet.pcm);
                     }
@@ -656,6 +669,7 @@ impl SoundCard {
                 shared.target_ms.store(playout.target_frames() as u64 * 10, Ordering::Relaxed);
                 shared.queued_ms.store(playout.buffered_frames() as u64 * 10, Ordering::Relaxed);
                 shared.correction_ppm.store(playout.correction_ppm(), Ordering::Relaxed);
+                generation
             },
             move |error| {
                 let _ = errors.send(("playback", error));
@@ -671,6 +685,37 @@ impl SoundCard {
     }
 }
 
+#[derive(Default)]
+struct CaptureClock {
+    sequence: u32,
+    last: Option<Instant>,
+}
+
+impl CaptureClock {
+    fn next(&mut self, now: Instant, overrun: bool) -> u32 {
+        // Only a confirmed device overrun warrants estimating missing 10 ms
+        // periods. Scheduling stalls and full queues already preserve numbering.
+        if overrun && let Some(last) = self.last {
+            let periods = (now.duration_since(last).as_millis() + 5) / 10;
+            self.sequence = self.sequence.wrapping_add(periods.saturating_sub(1) as u32);
+        }
+        self.last = Some(now);
+        let sequence = self.sequence;
+        self.sequence = sequence.wrapping_add(1);
+        sequence
+    }
+}
+
+#[test]
+fn capture_gaps_require_an_overrun() {
+    let mut clock = CaptureClock::default();
+    let start = Instant::now();
+    assert_eq!(clock.next(start, false), 0);
+    assert_eq!(clock.next(start + Duration::from_millis(90), false), 1);
+    assert_eq!(clock.next(start + Duration::from_millis(149), true), 7);
+    assert_eq!(clock.next(start + Duration::from_millis(159), false), 8);
+}
+
 /// Send captured frames to the client as they come from the sound card.
 async fn send_capture(connection: Connection, mut captured: mpsc::Receiver<Captured>) -> Result<()> {
     let mut loss = CaptureLoss::default();
@@ -682,7 +727,7 @@ async fn send_capture(connection: Connection, mut captured: mpsc::Receiver<Captu
                        the audio after it reaches the client that much early");
         }
         if let Some(gap) = expected.map(|next| sequence.wrapping_sub(next)).filter(|&gap| gap > 0) {
-            eprintln!("audio capture: {gap} frames had no room to be sent; the client plays silence for them");
+            eprintln!("audio capture: {gap} frames missing after capture overrun or queue drop; the client plays silence for them");
         }
         expected = Some(sequence.wrapping_add(1));
         for (out, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(frame) {
@@ -729,11 +774,9 @@ impl CaptureLoss {
     }
 }
 
-/// Pass received TX audio to the playback callback. `flush` drops what is queued; it is
-/// signalled when the client keys or releases PTT.
+/// Pass received TX audio to the playback callback. Control advances the epoch before acknowledging PTT.
 async fn receive_playback(
     connection: Connection,
-    flush: Arc<Notify>,
     link: PlaybackLink,
     report_stats: bool,
 ) -> Result<()> {
@@ -755,7 +798,6 @@ async fn receive_playback(
                     }
                 }
             }
-            _ = flush.notified() => { stats.flushes.fetch_add(1, Ordering::AcqRel); }
             _ = stats_clock.tick(), if report_stats => {
                 let get = |value: &AtomicU64| value.load(Ordering::Relaxed);
                 eprintln!("audio rx={} late={} duplicate={} missing={} rebuffer={} resync={} target_ms={} queued_ms={} correction_ppm={} max_gap_ms={} dropped={}",

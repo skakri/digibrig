@@ -312,3 +312,53 @@ If a serial write fails or times out after a partial command, retrying can send
 that command's prefix again; the bridge cannot tell how the radio interpreted it.
 The updated router and a capable client need to be deployed and tested with a
 dummy load before relying on this path for transmission.
+
+## Optional G90 panadapter
+
+Connect the G90 quadrature output to the stereo input of the ICUSBAUDIO2D
+(USB ID `0d8c:8810`). Keep the Digirig (`0d8c:0012`) connected for FT8.
+Update the router binary, init script and sound hotplug script together.
+The scripts select the Digirig mixer by USB ID even if the cards change order.
+
+While streaming, a dedicated Linux capture thread reads 96 kHz
+packed 24-bit stereo, forms L − jR, removes the block mean, applies a Hann
+window and estimates conjugate leakage from asymmetric peaks. Both FFT sizes cover 96 kHz. FT8YL displays the inner 80 kHz.
+
+After authentication the default is continuous delivery on one server-initiated
+unidirectional QUIC stream, starting with ASCII `IQ01` followed by fixed-size
+rows. A receiver can stop the stream to end delivery for this connection.
+A consumer that does not read the stream should advertise zero incoming
+unidirectional streams to avoid unsolicited traffic. Both FT8YL and the
+audio-only desktop client do this during
+the handshake, including on reconnect, so the router leaves the card closed.
+
+For on-demand use, open a second bidirectional stream and send the four-byte
+format identifier, then one byte per requested row. Close this stream to
+stop capture. An idle request stream times out after two seconds.
+
+| Format | FFT bins | Bin spacing | Hop | Rows/s | Payload/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ01 (default push or on demand) | 8192 | 11.72 Hz | 8192 | 11.72 | 96 kB |
+| IQ02 (FT8YL on demand) | 16384 | 5.86 Hz | 3072 | 31.25 | 512 kB |
+
+One unsigned byte represents each bin, starting at −48 kHz with DC halfway
+through the row. The nominal level in dBFS is `byte / 2 - 128`. Only the
+latest capture row is retained. FT8YL pipelines up to three requests to
+cover Wi-Fi latency and stops requesting rows when the view is paused.
+The audio datagram format and CAT stream are unchanged.
+
+### Optional I/Q noise calibration
+
+With the radio off and normal cables connected, record at least 10 seconds
+of raw 96 kHz packed S24_3LE stereo on the I/Q card. Use the same gain as
+during reception. The card must be free while recording. Run
+`python3 scripts/iq-profile.py radio-off.s24le noise.iqn` with NumPy installed.
+Copy the resulting profile to `/etc/digirig/noise.iqn` on this router only.
+The next spectrum subscription loads it. Rename it and reopen the spectrum
+to disable compensation. Recalibrate after wiring or gain changes.
+
+The IQN1 file contains the four-byte magic followed by 8192 and 16384
+one-byte attenuation limits in half-dB steps. Compensation reduces stationary
+excess at calibrated frequencies in the displayed spectrum. It can also
+reduce weak signals sharing those bins. It does not repair interference in
+the analog path or change the Digirig audio used for decoding.
