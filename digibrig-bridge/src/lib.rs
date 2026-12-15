@@ -88,6 +88,8 @@ pub enum Control {
         tx_lead_ms: u32,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         reliable_tx: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        staged_tx: bool,
     },
     Serial {
         #[serde(with = "serde_bytes")]
@@ -285,7 +287,7 @@ mod tests {
                 version: super::PROTOCOL_VERSION,
                 cat_ptt_watchdog: false,
                 teardown_watchdog: false,
-                tx_lead_ms: 0, reliable_tx: false,
+                tx_lead_ms: 0, reliable_tx: false, staged_tx: false,
             }
         );
     }

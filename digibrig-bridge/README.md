@@ -386,3 +386,15 @@ connection datagrams processed between samples, including the one ending the gap
 `min_playing_queue_ms` is the smallest such sample after rendering starts,
 excluding the final drain. It is -1 if playback had not started at the last
 sample. These measurements do not identify carrier loss or RF quality.
+
+### Optional staged PCM playback
+
+PC applications (including WSJT-X via a virtual sound device) continue to use
+the ordinary bidirectional PCM datagram path. No CAT, slot timing or waveform
+knowledge is required for network audio. Only reliable TX sessions advertise
+`staged_tx`. A client can then open TX02 instead of TX01, send the next epoch
+and 48 raw 10 ms mono S16LE blocks at 48 kHz, and hold them outside playback.
+Only GO on that stream during the matching armed window releases the prefix.
+Normal framed audio resumes at sequence 48. A reset, incomplete prefix or
+2.5 s staging timeout discards pending bytes. Staging never arms or refreshes
+the lease. Release still flushes the playback generation.

@@ -135,6 +135,7 @@ pub async fn authenticate_client_with_options(
             teardown_watchdog,
             tx_lead_ms,
             reliable_tx: false,
+            ..
         } if version == PROTOCOL_VERSION => Ok(ClientHandshake {
             send,
             receive,

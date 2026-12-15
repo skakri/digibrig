@@ -18,7 +18,7 @@ use clap::Parser;
 use digirig_bridge::{
     Control, FRAME_SAMPLES, PCM_BYTES, PROTOCOL_VERSION, PttLease, TX_LEAD_CAPACITY, TX_LEAD_MS,
     audio, cat_ptt::CatPtt, decode_audio, discovery::Advertisement, encode_audio, playout::Playout,
-    transport, write_control,
+    transport, write_control, wire,
 };
 use quinn::{Connection, rustls::pki_types::CertificateDer};
 use tokio::{
@@ -374,6 +374,7 @@ async fn session(
             cat_ptt_watchdog: true,
             teardown_watchdog: true,
             reliable_tx: reliable,
+            staged_tx: reliable,
             tx_lead_ms: if tx_lead { TX_LEAD_MS } else { 0 },
         },
     )
@@ -854,11 +855,36 @@ async fn receive_streams(
             continue;
         }
         let generation = u64::from_be_bytes(header[4..].try_into().unwrap());
-        if header[..4] != digirig_bridge::wire::TX_STREAM
-            || Some(generation) != *window.borrow_and_update()
-            || previous == Some(generation) {
+        if previous == Some(generation) { continue; }
+        // Only a prefix on this exact stream can be activated. A reset, FIN,
+        // timeout or session exit drops the private bytes without touching playout.
+        let mut prefix = Vec::new();
+        if header[..4] == wire::TX_STAGED {
+            let current = stats.flushes.load(Ordering::Acquire);
+            if generation % 2 == 0 || (generation != current && generation != current.wrapping_add(1)) {
+                continue;
+            }
+            prefix.resize(wire::TX_PREFIX_FRAMES * PCM_BYTES, 0);
+            let staged = Instant::now();
+            let receive = async {
+                stream.read_exact(&mut prefix).await?;
+                let ready = staged.elapsed();
+                let mut marker = [0; 2];
+                stream.read_exact(&mut marker).await?;
+                Ok::<_, quinn::ReadExactError>((ready, marker))
+            };
+            let Ok(Ok((ready, wire::TX_ACTIVATE))) =
+                time::timeout(Duration::from_millis(2500), receive).await else {
+                eprintln!("TX stream epoch={generation} reason=staging_cancelled");
+                continue;
+            };
+            eprintln!("TX delivery epoch={generation} prefix_ms={} hold_ms={}",
+                ready.as_millis(), staged.elapsed().saturating_sub(ready).as_millis());
+        } else if header[..4] != wire::TX_STREAM {
             continue;
         }
+        // Check after GO: the arm may have arrived while receiving the prefix.
+        if Some(generation) != *window.borrow_and_update() { continue; }
         previous = Some(generation);
         let mut last = None;
         let mut frame = [0; PCM_BYTES + digirig_bridge::AUDIO_HEADER_BYTES];
@@ -868,6 +894,17 @@ async fn receive_streams(
         let mut count = 0u32;
         let missing = stats.missing.load(Ordering::Acquire);
         let read = async {
+            if !prefix.is_empty() {
+                first = Some(Instant::now());
+                for pcm in prefix.chunks_exact(PCM_BYTES) {
+                    if packets.try_send(Packet { generation, sequence: count, pcm: pcm.to_vec() }).is_err() {
+                        stats.dropped.fetch_add(1, Ordering::Relaxed);
+                        return "queue_rejected";
+                    }
+                    count += 1;
+                }
+                trace.last = Some((Instant::now(), connection.stats().udp_rx.datagrams));
+            }
             loop {
                 let mut len = [0; 2];
                 match stream.read_exact(&mut len).await {
@@ -1065,7 +1102,7 @@ mod stream_tests {
             let peer = peer.unwrap();
             let router = router.unwrap();
             router.set_max_concurrent_uni_streams(1_u8.into());
-            let (tx, rx) = std_mpsc::sync_channel(10);
+            let (tx, rx) = std_mpsc::sync_channel(64);
             let (active, window) = watch::channel(Some(1));
             let stats = std::sync::Arc::new(PlaybackStats::default());
             let playback = stats.clone();
@@ -1106,6 +1143,38 @@ mod stream_tests {
             frame(&mut stalled, 1).await;
             assert!(stalled.stopped().await.unwrap().is_some());
             assert!(rx.try_recv().is_err());
+            drop(stalled);
+            active.send_replace(None);
+            stats.flushes.store(6, Ordering::Release);
+            let stage = || async {
+                let mut out = peer.open_uni().await.unwrap();
+                out.write_all(&wire::TX_STAGED).await.unwrap();
+                out.write_all(&7u64.to_be_bytes()).await.unwrap();
+                out.write_all(&vec![9; PCM_BYTES * wire::TX_PREFIX_FRAMES]).await.unwrap();
+                out
+            };
+            // A cancelled attempt can reuse the next epoch but never its bytes.
+            let mut cancelled = stage().await;
+            cancelled.reset(1u32.into()).unwrap();
+            let mut early = stage().await;
+            early.write_all(&wire::TX_ACTIVATE).await.unwrap();
+            assert!(early.stopped().await.unwrap().is_some());
+            drop(early);
+            assert!(rx.try_recv().is_err());
+            let mut staged = stage().await;
+            stats.flushes.store(7, Ordering::Release);
+            active.send_replace(Some(7));
+            time::sleep(Duration::from_millis(20)).await;
+            assert!(rx.try_recv().is_err(), "arming alone must never start audio");
+            staged.write_all(&wire::TX_ACTIVATE).await.unwrap();
+            frame(&mut staged, wire::TX_PREFIX_FRAMES as u32).await;
+            for seq in 0..=wire::TX_PREFIX_FRAMES {
+                let packet = wait_packet().await;
+                assert_eq!((packet.generation, packet.sequence), (7, seq as u32));
+                assert_eq!(packet.pcm, [if seq < wire::TX_PREFIX_FRAMES { 9 } else { 7 }; PCM_BYTES]);
+            }
+            active.send_replace(None);
+            assert!(staged.stopped().await.unwrap().is_some());
             task.abort();
         }).await.unwrap();
     }
