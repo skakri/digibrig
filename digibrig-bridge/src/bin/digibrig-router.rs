@@ -409,6 +409,7 @@ async fn session(
                     Control::Serial { bytes } => {
                         // A delayed command must not race past an expired teardown lease.
                         if cat_ptt.expire(&mut serial, Instant::now()).await? {
+                            eprintln!("CAT PTT lease expired; sent release command before serial request");
                             active_tx.send_replace(None);
                             flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                             reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
@@ -434,6 +435,7 @@ async fn session(
                         active_tx.send_replace(None);
                         flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
                         cat_ptt.run_registered(&mut serial, Instant::now()).await?;
+                        eprintln!("CAT PTT release written source=client");
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
                     Control::SetLines { rts, dtr } => {
@@ -481,7 +483,10 @@ async fn session(
     drop(active_tx);
     for attempt in 1..=3 {
         match cat_ptt.cleanup(&mut serial, Instant::now()).await {
-            Ok(()) => break,
+            Ok(()) => {
+                eprintln!("CAT teardown cleanup completed attempt={attempt}");
+                break;
+            }
             Err(error) => eprintln!("CAT teardown cleanup attempt {attempt} failed: {error:#}"),
         }
     }
@@ -865,16 +870,23 @@ async fn receive_streams(
         let read = async {
             loop {
                 let mut len = [0; 2];
-                if stream.read_exact(&mut len).await.is_err() { break; }
+                match stream.read_exact(&mut len).await {
+                    Ok(()) => {}
+                    Err(quinn::ReadExactError::FinishedEarly(0)) => break "fin",
+                    Err(quinn::ReadExactError::FinishedEarly(_)) => break "partial_length",
+                    Err(_) => break "length_read_error",
+                }
                 let size = u16::from_be_bytes(len) as usize;
-                if size > frame.len() || stream.read_exact(&mut frame[..size]).await.is_err() { break; }
-                let Some((sequence, pcm)) = decode_audio(&frame[..size]) else { break };
+                if size > frame.len() { break "oversize"; }
+                if stream.read_exact(&mut frame[..size]).await.is_err() { break "payload_read_error"; }
+                let Some((sequence, pcm)) = decode_audio(&frame[..size]) else { break "decode" };
                 // Once playback underruns, do not replay a delayed tail.
-                if sequence != count || stats.missing.load(Ordering::Acquire) != missing { break; }
+                if sequence != count { break "sequence"; }
+                if stats.missing.load(Ordering::Acquire) != missing { break "underrun"; }
                 // Reject a stalled partial startup even when no audio has
                 // played yet. The client allows 250 ms for the final drain.
                 let origin = first.get_or_insert_with(Instant::now);
-                if origin.elapsed() > Duration::from_millis(count as u64 * 10 + 250) { break; }
+                if origin.elapsed() > Duration::from_millis(count as u64 * 10 + 250) { break "deadline"; }
                 let now = Instant::now();
                 trace.sample(now, sequence, connection.stats().udp_rx.datagrams,
                     stats.queued_ms.load(Ordering::Relaxed),
@@ -882,20 +894,24 @@ async fn receive_streams(
                 record_gap(stats, &mut last);
                 if packets.try_send(Packet { generation, sequence, pcm: pcm.to_vec() }).is_err() {
                     stats.dropped.fetch_add(1, Ordering::Relaxed);
-                    break;
+                    break "queue_rejected";
                 }
                 count += 1;
             }
         };
-        tokio::select! {
+        let reason = tokio::select! {
             biased;
-            result = window.changed() => { result?; }
-            _ = read => {}
-        }
+            result = window.changed() => { result?; "window_changed" }
+            reason = read => reason,
+        };
+        // A rejected frame never reaches trace.sample. Keep the final wait separate
+        // from gaps between valid frames, including when a release cancels the read.
+        let since_last_ms = trace.last.map_or(-1, |(at, _)| at.elapsed().as_millis() as i64);
+        let missing_delta = stats.missing.load(Ordering::Acquire).saturating_sub(missing);
         eprintln!("TX delivery epoch={generation} max_gap_ms={} before_frame={} udp_delta={} queue_at_gap_ms={} min_playing_queue_ms={}",
             trace.longest.as_millis(), trace.frame, trace.udp_delta, trace.queue_at_gap,
             trace.min_queue.map_or(-1, |v| v as i64));
-        eprintln!("TX stream epoch={generation} received={count} rendered={} queued_ms={}",
+        eprintln!("TX stream epoch={generation} received={count} rendered={} queued_ms={} reason={reason} since_last_ms={since_last_ms} missing_delta={missing_delta}",
             stats.rendered.load(Ordering::Acquire).saturating_sub(rendered),
             stats.queued_ms.load(Ordering::Acquire));
     }
@@ -1051,8 +1067,10 @@ mod stream_tests {
             router.set_max_concurrent_uni_streams(1_u8.into());
             let (tx, rx) = std_mpsc::sync_channel(10);
             let (active, window) = watch::channel(Some(1));
+            let stats = std::sync::Arc::new(PlaybackStats::default());
+            let playback = stats.clone();
             let task = tokio::spawn(async move {
-                receive_streams(&router, window, &tx, &PlaybackStats::default()).await
+                receive_streams(&router, window, &tx, &playback).await
             });
             let mut first = stream(&peer, 1).await;
             frame(&mut first, 0).await;
@@ -1078,6 +1096,15 @@ mod stream_tests {
             assert_eq!(good.pcm, [7; PCM_BYTES]);
             frame(&mut current, 2).await;
             assert!(current.stopped().await.unwrap().is_some());
+            assert!(rx.try_recv().is_err());
+            drop(current);
+            active.send_replace(Some(5));
+            let mut stalled = stream(&peer, 5).await;
+            frame(&mut stalled, 0).await;
+            assert_eq!(wait_packet().await.generation, 5);
+            stats.missing.fetch_add(1, Ordering::Release);
+            frame(&mut stalled, 1).await;
+            assert!(stalled.stopped().await.unwrap().is_some());
             assert!(rx.try_recv().is_err());
             task.abort();
         }).await.unwrap();
