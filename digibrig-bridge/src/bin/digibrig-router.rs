@@ -1149,6 +1149,49 @@ mod stream_tests {
     }
 
     #[tokio::test]
+    async fn capture_rate_changes_on_frame_boundaries_without_renumbering() {
+        time::timeout(Duration::from_secs(5), async {
+            let identity = rcgen::generate_simple_self_signed(vec!["digibrig".into()]).unwrap();
+            let cert = identity.cert.der().clone();
+            let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let server = transport::server_endpoint(addr, cert.clone(), key.into()).unwrap();
+            let client = transport::client_endpoint(addr, cert).unwrap();
+            let (peer, router) = tokio::join!(
+                client.connect(server.local_addr().unwrap(), "digibrig").unwrap(),
+                async { server.accept().await.unwrap().await }
+            );
+            let peer = peer.unwrap();
+            let router = router.unwrap();
+            let (source, frames) = mpsc::channel(2);
+            let (rate, current) = watch::channel(48_000);
+            let task = tokio::spawn(send_capture(router, frames, current));
+            for (seq, hz) in [(31, 48_000u16), (32, 12_000), (33, 48_000)] {
+                if seq > 31 {
+                    // Same CBOR payload as the Android JNI loopback test.
+                    let mut data = b"\xa2\x64type\x6creceive_rate\x62hz\x19".to_vec();
+                    data.extend_from_slice(&hz.to_be_bytes());
+                    let Control::ReceiveRate { hz } = ciborium::from_reader(data.as_slice()).unwrap()
+                        else { panic!("capture command not recognized") };
+                    rate.send_replace(hz);
+                }
+                source.send((seq, [123; FRAME_SAMPLES])).await.unwrap();
+                let packet = peer.read_datagram().await.unwrap();
+                if hz == 12_000 {
+                    assert_eq!(packet.len(), 248);
+                    assert_eq!(&packet[..4], b"RX12");
+                    assert_eq!(&packet[4..8], &seq.to_be_bytes());
+                } else {
+                    let (number, pcm) = decode_audio(&packet).unwrap();
+                    assert_eq!(number, seq);
+                    assert_eq!(&pcm[..2], &123i16.to_le_bytes());
+                }
+            }
+            task.abort();
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn release_cancels_partial_audio_and_rejects_stale_streams() {
         time::timeout(Duration::from_secs(5), async {
             let identity = rcgen::generate_simple_self_signed(vec!["digibrig".into()]).unwrap();
