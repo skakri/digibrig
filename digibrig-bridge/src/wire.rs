@@ -42,3 +42,5 @@ pub const TX_STREAM: [u8; 4] = *b"TX01";
 pub const TX_STAGED: [u8; 4] = *b"TX02";
 pub const TX_PREFIX_FRAMES: usize = 48;
 pub const TX_ACTIVATE: [u8; 2] = *b"GO";
+/// Router-initiated bidirectional stream: magic and the staged uni stream index.
+pub const TX_READY: [u8; 4] = *b"TXOK";

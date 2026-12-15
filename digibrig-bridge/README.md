@@ -398,3 +398,8 @@ Only GO on that stream during the matching armed window releases the prefix.
 Normal framed audio resumes at sequence 48. A reset, incomplete prefix or
 2.5 s staging timeout discards pending bytes. Staging never arms or refreshes
 the lease. Release still flushes the playback generation.
+
+Once the complete prefix is buffered, the router sends TXOK and the originating
+unidirectional stream index (u64 big-endian) on a new server-initiated
+bidirectional stream. Wait for the matching receipt before arming. An epoch
+alone cannot distinguish retries after a cancelled preparation.

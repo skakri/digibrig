@@ -869,9 +869,15 @@ async fn receive_streams(
             let receive = async {
                 stream.read_exact(&mut prefix).await?;
                 let ready = staged.elapsed();
+                // The stream index distinguishes cancelled attempts at the same epoch.
+                // Server-initiated bidirectional streams are separate from IQ requests.
+                let (mut ack, _) = connection.open_bi().await?;
+                ack.write_all(&wire::TX_READY).await?;
+                ack.write_all(&stream.id().index().to_be_bytes()).await?;
+                ack.finish()?;
                 let mut marker = [0; 2];
                 stream.read_exact(&mut marker).await?;
-                Ok::<_, quinn::ReadExactError>((ready, marker))
+                Ok::<_, anyhow::Error>((ready, marker))
             };
             let Ok(Ok((ready, wire::TX_ACTIVATE))) =
                 time::timeout(Duration::from_millis(2500), receive).await else {
@@ -1162,6 +1168,12 @@ mod stream_tests {
             drop(early);
             assert!(rx.try_recv().is_err());
             let mut staged = stage().await;
+            loop {
+                let (_, mut ack) = peer.accept_bi().await.unwrap();
+                assert_eq!(ack.read_u32().await.unwrap(), u32::from_be_bytes(wire::TX_READY));
+                if ack.read_u64().await.unwrap() == staged.id().index() { break; }
+            }
+            assert!(rx.try_recv().is_err());
             stats.flushes.store(7, Ordering::Release);
             active.send_replace(Some(7));
             time::sleep(Duration::from_millis(20)).await;
