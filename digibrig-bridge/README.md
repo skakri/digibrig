@@ -403,3 +403,12 @@ Once the complete prefix is buffered, the router sends TXOK and the originating
 unidirectional stream index (u64 big-endian) on a new server-initiated
 bidirectional stream. Wait for the matching receipt before arming. An epoch
 alone cannot distinguish retries after a cancelled preparation.
+
+### Receive rate
+
+The capture device stays at 48 kHz. Each session starts with the existing
+48 kHz datagrams. The CBOR control message `{"type":"receive_rate","hz":12000}`
+selects filtered 12 kHz receive audio. Use 48000 to return to full rate.
+An RX12 datagram carries the four ASCII bytes RX12, a big-endian u32 sequence,
+and 120 signed little-endian 16-bit mono samples. Both formats use the same
+sequence and 10 ms cadence. Playback and TX are independent of this setting.

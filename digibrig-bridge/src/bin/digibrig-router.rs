@@ -1,3 +1,5 @@
+#[path = "../decimator.rs"]
+mod decimator;
 #[cfg(target_os = "linux")]
 #[path = "../panadapter.rs"]
 mod panadapter;
@@ -385,7 +387,9 @@ async fn session(
     }
     #[cfg(target_os = "linux")]
     let spectrum = tokio::spawn(panadapter::serve(connection.clone()));
-    let mut audio_capture = tokio::spawn(send_capture(connection.clone(), captured));
+    // Every new session starts with the PC audio format until explicitly changed.
+    let (capture_rate, rate) = watch::channel(48_000u32);
+    let mut audio_capture = tokio::spawn(send_capture(connection.clone(), captured, rate));
     let flush_playback = playback.stats.clone();
     let (active_tx, window) = watch::channel(None);
     let mut audio_playback = tokio::spawn(receive_playback(
@@ -445,6 +449,9 @@ async fn session(
                             serial.write_request_to_send(rts)?;
                             serial.write_data_terminal_ready(dtr)?;
                         }
+                    }
+                    Control::ReceiveRate { hz: hz @ (12_000 | 48_000) } => {
+                        capture_rate.send_replace(hz);
                     }
                     Control::SerialSettings { baud: new } if (300..=4_000_000).contains(&new) => {
                         serial.set_baud_rate(new)?;
@@ -746,7 +753,42 @@ fn capture_gaps_require_an_overrun() {
 }
 
 /// Send captured frames to the client as they come from the sound card.
-async fn send_capture(connection: Connection, mut captured: mpsc::Receiver<Captured>) -> Result<()> {
+fn compact_audio(filter: &mut decimator::Decimator, output: &mut Vec<f32>,
+                 sequence: u32, frame: &[i16; FRAME_SAMPLES]) -> [u8; wire::RX12_BYTES] {
+    output.clear();
+    filter.process(frame, output);
+    let mut packet = [0; wire::RX12_BYTES];
+    packet[..4].copy_from_slice(&wire::RX12);
+    packet[4..8].copy_from_slice(&sequence.to_be_bytes());
+    for (bytes, sample) in packet[8..].chunks_exact_mut(2).zip(output.iter()) {
+        bytes.copy_from_slice(&((*sample * 32768.0).round() as i16).to_le_bytes());
+    }
+    packet
+}
+
+#[test]
+fn compact_rx_filters_before_decimation() {
+    fn energy(hz: f32) -> f64 {
+        let mut filter = decimator::Decimator::default();
+        let mut output = Vec::new();
+        let frame = std::array::from_fn(|i|
+            ((std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 12000.0) as i16);
+        compact_audio(&mut filter, &mut output, 0, &frame);
+        let packet = compact_audio(&mut filter, &mut output, 1, &frame);
+        assert_eq!(&packet[..8], b"RX12\x00\x00\x00\x01");
+        assert_eq!(output.len(), 120);
+        packet[8..].chunks_exact(2).map(|p| f64::from(i16::from_le_bytes([p[0],p[1]])).powi(2)).sum()
+    }
+    let pass = energy(1500.0);
+    assert!(pass > 8e9);
+    assert!(energy(10000.0) < pass * 0.0001);
+}
+
+async fn send_capture(connection: Connection, mut captured: mpsc::Receiver<Captured>,
+                      rate: watch::Receiver<u32>) -> Result<()> {
+    let mut hz = 48_000;
+    let mut filter = decimator::Decimator::default();
+    let mut output = Vec::with_capacity(wire::RX12_SAMPLES);
     let mut loss = CaptureLoss::default();
     let mut expected: Option<u32> = None;
     let mut bytes = [0_u8; PCM_BYTES];
@@ -758,7 +800,21 @@ async fn send_capture(connection: Connection, mut captured: mpsc::Receiver<Captu
         if let Some(gap) = expected.map(|next| sequence.wrapping_sub(next)).filter(|&gap| gap > 0) {
             eprintln!("audio capture: {gap} frames missing after capture overrun or queue drop; the client plays silence for them");
         }
+        let requested = *rate.borrow();
+        if requested != hz {
+            hz = requested;
+            filter = decimator::Decimator::default();
+            eprintln!("audio capture rate_hz={hz} sequence={sequence}");
+        }
+        if hz == 12_000 && expected.is_some_and(|next| next != sequence) {
+            filter = decimator::Decimator::default();
+        }
         expected = Some(sequence.wrapping_add(1));
+        if hz == 12_000 {
+            let packet = compact_audio(&mut filter, &mut output, sequence, &frame);
+            connection.send_datagram(packet.to_vec().into())?;
+            continue;
+        }
         for (out, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(frame) {
             *out = sample.to_le_bytes();
         }

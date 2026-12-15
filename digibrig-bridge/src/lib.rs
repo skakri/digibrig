@@ -109,6 +109,7 @@ pub enum Control {
     TeardownState {
         armed: bool,
     },
+    ReceiveRate { hz: u32 },
     SerialSettings {
         baud: u32,
     },

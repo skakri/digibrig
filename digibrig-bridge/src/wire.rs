@@ -44,3 +44,8 @@ pub const TX_PREFIX_FRAMES: usize = 48;
 pub const TX_ACTIVATE: [u8; 2] = *b"GO";
 /// Router-initiated bidirectional stream: magic and the staged uni stream index.
 pub const TX_READY: [u8; 4] = *b"TXOK";
+
+/// 10 ms of filtered mono S16LE, identified independently on each datagram.
+pub const RX12: [u8; 4] = *b"RX12";
+pub const RX12_SAMPLES: usize = 120;
+pub const RX12_BYTES: usize = 8 + RX12_SAMPLES * 2;
