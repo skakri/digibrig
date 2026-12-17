@@ -30,8 +30,9 @@ pub const MAX_CONTROL_FRAME: usize = 16 * 1024;
 pub const PTT_LEASE: Duration = Duration::from_millis(2_000);
 /// How far ahead of real time a client may send TX audio when the router accepts it. The
 /// router then holds that much audio, so a client or network stall shorter than this leaves
-/// no gap on the air.
-pub const TX_LEAD_MS: u32 = 2_000;
+/// no gap on the air. Five seconds covers One UI restricting a background app for 1.5 s per
+/// app launch, twice in a row, with the PTT lease still refreshed between the two.
+pub const TX_LEAD_MS: u32 = 5_000;
 /// Playback slots for a leading client: the lead plus room for network delay on top of it.
 pub const TX_LEAD_CAPACITY: usize = (TX_LEAD_MS as usize / 10) + 64;
 

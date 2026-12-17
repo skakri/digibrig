@@ -193,6 +193,37 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_sender_rides_out_two_back_to_back_launch_boosts() {
+        // One UI restricts background apps for 1.5 s while another app launches; two launches
+        // half a second apart took 3 s from a transmission (2026-12-17). The client starts with
+        // the 48-frame staged prefix and builds its lead at twice real time, as FT8YL does.
+        let lead = crate::TX_LEAD_MS / 10;
+        let mut jitter = JitterBuffer::with_capacity(crate::TX_LEAD_CAPACITY);
+        let total = 1_264_u32;
+        let (mut sent, mut played) = (0, Vec::new());
+        while sent < crate::wire::TX_PREFIX_FRAMES as u32 {
+            assert!(jitter.push(sent, &(sent as u16).to_le_bytes().repeat(PCM_BYTES / 2)));
+            sent += 1;
+        }
+        for tick in 0..total + 100 {
+            let frozen = (700..850).contains(&tick) || (900..1_050).contains(&tick);
+            let mut burst = 0;
+            while !frozen && burst < 2 && sent < total && sent < tick + lead {
+                assert!(jitter.push(sent, &(sent as u16).to_le_bytes().repeat(PCM_BYTES / 2)));
+                sent += 1;
+                burst += 1;
+            }
+            if let Some(frame) = jitter.next_frame() {
+                played.push(u16::from_le_bytes([frame[0], frame[1]]) as u32);
+                if played.len() == total as usize {
+                    assert_eq!((jitter.stats().missing, jitter.stats().resyncs), (0, 0));
+                }
+            }
+        }
+        assert_eq!(played, (0..total).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn reset_drops_a_cancelled_transmissions_queue() {
         let mut jitter = JitterBuffer::with_capacity(crate::TX_LEAD_CAPACITY);
         for seq in 0..150 {

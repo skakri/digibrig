@@ -666,7 +666,7 @@ impl SoundCard {
         .context("open the sound card for capture")?;
 
         // Seconds of TX lead can arrive in a burst between callbacks.
-        let (packets, packet_rx) = std_mpsc::sync_channel::<Packet>(512);
+        let (packets, packet_rx) = std_mpsc::sync_channel::<Packet>(TX_LEAD_CAPACITY.max(512));
         let stats = Arc::new(PlaybackStats::default());
         let shared = stats.clone();
         let mut generation = 0;
