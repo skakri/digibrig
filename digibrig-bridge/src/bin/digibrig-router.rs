@@ -202,6 +202,15 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Close the TX window: playback stops and the next window gets a new epoch. A window ends
+/// once: the client mirrors the epoch and counts only its own release, so a release after the
+/// lease watchdog already closed the window must not count again.
+fn end_window(active: &watch::Sender<Option<u64>>, flushes: &AtomicU64) {
+    if active.send_replace(None).is_some() {
+        flushes.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 fn open_serial(options: &Options, baud: u32) -> Result<SerialStream> {
     let mut serial = tokio_serial::new(&options.serial, baud)
         .dtr_on_open(false)
@@ -415,8 +424,7 @@ async fn session(
                         // A delayed command must not race past an expired teardown lease.
                         if cat_ptt.expire(&mut serial, Instant::now()).await? {
                             eprintln!("CAT PTT lease expired; sent release command before serial request");
-                            active_tx.send_replace(None);
-                            flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
+                            end_window(&active_tx, &flush_playback.flushes);
                             reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                         }
                         if cat_ptt.teardown_requires_rearm() {
@@ -437,8 +445,7 @@ async fn session(
                     }
                     Control::TeardownKeepalive => cat_ptt.refresh(Instant::now()),
                     Control::TeardownRun => {
-                        active_tx.send_replace(None);
-                        flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
+                        end_window(&active_tx, &flush_playback.flushes);
                         cat_ptt.run_registered(&mut serial, Instant::now()).await?;
                         eprintln!("CAT PTT release written source=client");
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
@@ -461,8 +468,7 @@ async fn session(
                 },
                 _ = expiry.tick() => {
                     if cat_ptt.expire(&mut serial, Instant::now()).await? {
-                        active_tx.send_replace(None);
-                        flush_playback.flushes.fetch_add(1, Ordering::AcqRel);
+                        end_window(&active_tx, &flush_playback.flushes);
                         eprintln!("CAT PTT lease expired; sent release command");
                         reply(&mut control_out, &Control::TeardownState { armed: false }).await?;
                     }
@@ -1080,6 +1086,28 @@ mod pending_file_tests {
 }
 
 #[cfg(test)]
+mod window_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tokio::sync::watch;
+
+    use super::end_window;
+
+    #[test]
+    fn a_release_after_the_lease_expired_does_not_end_the_window_twice() {
+        // 2026-12-18: One UI froze FT8YL past its PTT lease; the router expired the window, then
+        // the thawed client released it again. The second count put the client one epoch
+        // behind, and every later transmission was stopped right after GO.
+        let (active, _seen) = watch::channel(Some(59_u64));
+        let flushes = AtomicU64::new(59);
+        end_window(&active, &flushes); // lease expired
+        end_window(&active, &flushes); // client release
+        assert_eq!(flushes.load(Ordering::Acquire), 60);
+        assert_eq!(*active.borrow(), None);
+    }
+}
+
+#[cfg(test)]
 mod capture_loss_tests {
     use std::time::{Duration, Instant};
 
@@ -1207,7 +1235,7 @@ mod stream_tests {
             let peer = peer.unwrap();
             let router = router.unwrap();
             router.set_max_concurrent_uni_streams(1_u8.into());
-            let (tx, rx) = std_mpsc::sync_channel(64);
+            let (tx, rx) = std_mpsc::sync_channel(TX_LEAD_CAPACITY.max(512)); // as the router sizes it
             let (active, window) = watch::channel(Some(1));
             let stats = std::sync::Arc::new(PlaybackStats::default());
             let playback = stats.clone();
