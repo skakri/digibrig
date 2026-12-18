@@ -37,10 +37,12 @@ pub fn client_endpoint_with_spectrum(
 /// prefixed encode_audio packets. All integers are big-endian.
 pub const TX_STREAM: [u8; 4] = *b"TX01";
 
-/// Optional TX02: magic, next u64 epoch, fixed raw S16LE prefix, GO marker,
+/// Optional TX03: magic, next u64 epoch, fixed raw S16LE prefix, GO marker,
 /// then TX01 length-prefixed packets starting at sequence TX_PREFIX_FRAMES.
-pub const TX_STAGED: [u8; 4] = *b"TX02";
-pub const TX_PREFIX_FRAMES: usize = 48;
+/// The prefix (2 s) covers a phone stall right after GO, before the sender has built its lead.
+/// TX02 carried 48 frames; a new magic keeps old clients and routers from misreading each other.
+pub const TX_STAGED: [u8; 4] = *b"TX03";
+pub const TX_PREFIX_FRAMES: usize = 200;
 pub const TX_ACTIVATE: [u8; 2] = *b"GO";
 /// Router-initiated bidirectional stream: magic and the staged uni stream index.
 pub const TX_READY: [u8; 4] = *b"TXOK";
